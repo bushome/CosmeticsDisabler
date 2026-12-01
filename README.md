@@ -28,7 +28,7 @@ cosmetics are not handled yet.
 
 | Folder | Game | Server API (submodule) |
 |---|---|---|
-| [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/ArkServerApi/AsaApi) at `ASA/extern/AsaApi` |
+| [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` |
 
 ASA only: cosmetics exist only in ASA, so there is no ASE version.
 

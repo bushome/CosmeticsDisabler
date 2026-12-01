@@ -188,7 +188,7 @@ set by a `Directory.Build.props` above the repo, as on the dev machine) and fall
 `extern\AsaApi` submodule.
 
 1. Make sure AsaApi is available (shared checkout, or `git submodule update --init --recursive`) and that
-   `out_lib\AsaApi.lib` exists there (build `AsaApi.sln` Release x64 once, or copy it from the AsaApi release zip).
+   `out_lib\AsaApi.lib` exists there (build `AsaApi.sln` Release x64 once, or copy `AsaApi.lib` from the [AsaApi release](https://github.com/bushome/AsaApi/releases)).
 2. Open `CosmeticsDisabler.sln`, select **Release | x64**, build.
 3. Output: `out\CosmeticsDisabler.dll` (plus `.dll.arkapi` for hot reload) and the ready-to-copy folder
    `out\CosmeticsDisabler\`.
