@@ -52,15 +52,8 @@
   // still apply skins. Hooks UActorChannel::ReplicateActor, which runs for every actor on every connection. On by default.
   // Also withholds the skin change multicasts (MultiRefreshStructureSkin) from console connections, so a skin changed or
   // applied while a console player is in range does not reach them. That hook runs for every remote function call.
-  // Works without the probe. Item skins are not covered by this setting.
+  // Item skins are covered by BlockItemSkinsForConsoles.
   "BlockStructureSkinsForConsoles": true,
-
-  // EXPERIMENTAL, 0 = off. Spreads structure skin loading for PC players: every skinned structure a PC player receives
-  // arrives plain first and is queued for that player. After this many seconds (counted from the first skinned structure
-  // the player sees) the queue is released ReleaseStructureSkinsPerSecond at a time; each released structure is sent again
-  // with its skin. Structures that come into range later are queued and released the same way. Console viewers are not
-  // affected (BlockStructureSkinsForConsoles decides for them). Set the delay a little above your usual login time.
-  "DeferStructureSkins_Seconds": 0,
 
   // Player chat commands. Command names start with a slash and are registered when the server starts (changing
   // them or switching a feature on needs a restart, not just a reload).
@@ -98,44 +91,20 @@
   // StripMode is "CustomOnly". Items carrying a mod cosmetic id count as custom.
   "FilterItems": false,
 
-  // Cap on individual "seen one" log lines per summary window (0 - 1000). 0 = counters only.
+  // Cap on per-event log lines (a blocked skin apply, an item skin blanked or stripped, ...) per SummaryInterval_Seconds
+  // (0 - 1000). 0 = counters only (see the Status command).
   "MaxDetailLinesPerSummary": 50,
 
-  // Count remote functions (RPCs) sent to console connections whose name mentions items, skins, cosmetics, equipment
-  // or costumes, by function and target class. Finds which call carries what a console sees. Hooks the per-connection
-  // RPC send (ProcessRemoteFunctionForChannelPrivate). Count only: nothing is changed. Test servers only.
-  "ProbeClientRpcs": false,
+  // PC skin delay, 0 = off (0 - 600 seconds). Shortens logins at heavily skinned bases: PC players see skinned structures
+  // plain for this many seconds after the first skinned structure reaches them, then the skins fill in gradually,
+  // PCStructureSkinsPerSecond at a time. Structures that come into range later fill in the same way. Console viewers are
+  // not affected (BlockStructureSkinsForConsoles decides for them). Set it a little above your usual login time.
+  // Called DeferStructureSkins_Seconds before 0.7; the old name still works.
+  "PCStructureSkinsDelay_Seconds": 0,
 
-  // Log skinned items initialized from incoming data or loaded from a save. The report also counts skins removed
-  // by StripItemsOnEntry and StripSavedItems when those settings are enabled.
-  "ProbeItemEntry": false,
-
-  // Log which player asks for which items (hooks UPrimalInventoryComponent::ServerRequestItems): the viewer's platform,
-  // whether the request is for equipped gear (what other players see on a character), and how many of the items sent
-  // carried a skin. Also counts skinned items built outside any request. Count and log only: nothing is changed.
-  // Groundwork for hiding item skins from console viewers only. Test servers only.
-  "ProbeItemRequests": false,
-
-  // Log what item data is being built for clients: how many items carry a skin / mod cosmetic.
-  "ProbeItems": false,
-
-  // Log characters being replicated with a hair/eyebrow/facial hair mod cosmetic (only positive ids
-  // count; -1 and 0 mean none), with the owner's platform.
-  "ProbePlayers": false,
-
-  // Count skinned structures as they are replicated to each connection, by the connection's platform (PC, console,
-  // unknown), plus the time the game spends replicating them. Hooks UActorChannel::ReplicateActor, which runs for
-  // every replicated actor on every connection, so leave it off outside tests. Count and log only: nothing is changed.
-  // This is the groundwork for a mode that keeps skins for PC players and hides them from consoles.
-  "ProbeStructureChannels": false,
-
-  // Log structure skin messages (the multicast that pushes a skin change to clients).
-  "ProbeStructureMessages": false,
-
-  // Log only, off by default. When a player logs in, writes one line per skin item in the player's own inventory
-  // (class, whether the game marks it as an unlocked cosmetic, mod id) so lost unlocked skins can be compared
-  // between logins. Changes nothing.
-  "ProbeUnlockedCosmetics": false,
+  // Structure skins filled in per second per PC player once PCStructureSkinsDelay_Seconds has passed (1 - 5000).
+  // Called ReleaseStructureSkinsPerSecond before 0.7; the old name still works.
+  "PCStructureSkinsPerSecond": 50,
 
   // Which connection platforms get no skins (structures, items and skin-change messages). Default [3, 4, 5]: Xbox Series X,
   // Xbox Series S, PS5. Measured on real consoles: 1 PC (GeForce Now too), 3 Series X, 4 Series S, 5 PS5. To block only the
@@ -147,13 +116,10 @@
   // value that could not be read. true (default) = no skins, the safe choice; false = those connections see skins.
   "BlockSkinsForUnknownPlatforms": true,
 
-  // Read UNetConnection::ConnectionPlatform (one byte) for each character's player and log it next to
-  // the crossplay platform. Seen values (test server, real consoles): 1 PC (GeForce Now too), 3 Xbox Series X, 4 Xbox Series S, 5 PS5 slim, 2 / 6 unconfirmed.
+  // Read UNetConnection::ConnectionPlatform (one byte) for each viewer's connection; the platform blocking above needs it.
+  // Seen values (test server, real consoles): 1 PC (GeForce Now too), 3 Xbox Series X, 4 Xbox Series S, 5 PS5 slim, 2 / 6 unconfirmed.
   // Turn off if this ever misbehaves on your build.
   "ReadConnectionPlatform": true,
-
-  // Structure skins released per second per PC player while DeferStructureSkins_Seconds is on (1 - 5000).
-  "ReleaseStructureSkinsPerSecond": 50,
 
   // Actors the Scan / Strip commands look at per second (100 - 1000000). Lower = gentler on the server.
   "ScanActorsPerTick": 20000,
@@ -188,10 +154,7 @@
   // data once a save is written, so test it on a test server first and keep a backup of the save.
   "StripSavedItems": false,
 
-  // Write the periodic probe summary to the log. Status can still show current counters on demand.
-  "LogProbeSummary": false,
-
-  // Seconds between counter and detail-budget resets (5 - 3600). Also the log interval when enabled.
+  // Seconds between resets of the Status counters and of the per-event log limit (5 - 3600).
   "SummaryInterval_Seconds": 30,
 
   // Testing only: EOS IDs of players whose connection is handled as a console, whatever platform it reports, so

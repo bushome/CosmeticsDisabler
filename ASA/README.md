@@ -1,4 +1,4 @@
-# CosmeticsDisabler (ASA) - build 0.6.0
+# CosmeticsDisabler (ASA) - build 0.7.0
 
 CosmeticsDisabler keeps applied cosmetics (structure skins and item skins, official and mod) from reaching clients,
 which stops the crashes and slow base loading they cause, mostly on consoles. Skins are only ever removed from
@@ -19,24 +19,25 @@ Everything that changes game data is off by default and has its own switch:
 - the apply guard `BlockSkinApply` (refuses new skins),
 - `FilterItems` (blanks the skin in item data sent to every client; the server item is untouched).
 
-The probes (`Probe...` switches) only count and log, and all ship off. Run a new version on a test server (full live mod
-and plugin loadout, with a PC client and, if you can, a console client connected) before a live map.
+Run a new version on a test server (full live mod and plugin loadout, with a PC client and, if you can, a console client
+connected) before a live map.
 
 ## What it logs
 
-| Hook | What is counted |
-|---|---|
-| `UPrimalItem.GetItemNetInfo(bool)` (only when building data for a client) | items sent, items carrying a skin class, a mod cosmetic id or custom item data; skin class names; mod ids |
-| `AShooterCharacter.PreReplication` | characters carrying a hair / eyebrow / facial hair mod cosmetic id (only positive ids count; -1 and 0 mean none), plus every character's platform: the crossplay platform (`Windows`, `XSX`, `PS5`, `Unknown`) and the connection platform byte (1 PC, 3 Xbox Series X, 4 Xbox Series S, 5 PS5 as measured on a test server, 2 / 6 unconfirmed) |
-| `APrimalStructure.MultiHandleSkinNetMessage` | structure skin messages (the multicast that pushes a skin change), message names, structure classes |
-| `UPrimalItem.InitFromNetInfo` (with `ProbeItemEntry` or `StripItemsOnEntry`) | how many incoming items carry a skin, and how many had it removed |
-| `UActorChannel.ReplicateActor()` (with `ProbeStructureChannels`) | skinned structures sent to each connection, by connection platform; distinct connection/structure pairs; time spent in the call |
-| `UPrimalItem.InventoryLoadedFromSaveGame` (with `ProbeItemEntry` or `StripSavedItems`) | items loaded from the save with a skin, their owner class and team, and how many were stripped |
+- At startup: one `Hook (...)` line per hook with `ok` or `FAILED`, then `CosmeticsDisabler 0.7.0 loaded: ...` with the
+  main switches.
+- One line per event, for example `blocked skin apply`, `item skin removed on load`, `held weapon: ... blanked`,
+  `skin multicast ... withheld`, `PC skin delay: done ...`. At most `MaxDetailLinesPerSummary` of these lines are written
+  per `SummaryInterval_Seconds`; the counters keep counting past that.
+- `CosmeticsDisabler.Status` writes the counters of the current window: what was blanked for blocked viewers
+  (structures, items, mod ids, held weapons, skin change messages withheld, worn skin items unequipped), `FilterItems`,
+  `BlockSkinApply`, the item strips, plus the number of known connections, `/hideskins` players and the PC skin delay
+  state. The counters reset every `SummaryInterval_Seconds`.
+- Strips, restores, player commands and database errors log their own lines.
 
-Enable the `Probe...` switches you need for troubleshooting. `LogProbeSummary` is off by default. Turn it
-on to write a summary every `SummaryInterval_Seconds`. The interval also resets the counters and the
-`MaxDetailLinesPerSummary` budget for individual probe lines. `CosmeticsDisabler.Status` can still write
-the current counters to the log on demand.
+Before 0.7 the plugin had investigation probes (`Probe...` switches and `LogProbeSummary`). They were used to find how
+skins reach clients and are gone; those keys in an old `config.json` are ignored and named once at startup so they can
+be deleted.
 
 ## Item skins: where they are removed
 
@@ -79,26 +80,17 @@ A command refused because `EnableStrip` is false says so in the reply and writes
 
 | Key | Default | Meaning |
 |---|---|---|
-| `ProbeItems` | `false` | log item data built for clients |
-| `ProbeItemEntry` | `false` | log skinned items entering an inventory and count which game functions fire (changes nothing) |
-| `ProbeUnlockedCosmetics` | `false` | at login, log the skin items in the player's own inventory with the game's unlocked-cosmetic flag, once per player per session (changes nothing) |
-| `ProbePlayers` | `false` | log characters with hair / eyebrow / facial hair cosmetics |
-| `ProbeStructureMessages` | `false` | log structure skin messages |
-| `ProbeStructureChannels` | `false` | count skinned structures replicated to each connection by platform (PC / console / unknown) and the time spent; hooks `UActorChannel::ReplicateActor` (installed when first switched on). Test servers only |
 | `BlockItemSkinsForConsoles` | `true` | blank item skins and mod cosmetic ids in the item data sent to console viewers only: a console player's own items, single items they receive, the gear they see on other characters, and weapons other players hold; PC viewers keep skins; the server item keeps its skin. Hooks `ServerRequestItems`, `ClientAddActorItem` and `ReplicateActor`; needs `ReadConnectionPlatform`. See *Console viewers* below |
 | `BlockStructureSkinsForConsoles` | `true` | blank structure skins (official and mod) on console connections only, and withhold skin-change messages from them; PC viewers keep skins and can still apply them. Hooks `ReplicateActor` and the structure skin multicast. See *Console viewers* below |
 | `BlockSkinsForPlatforms` | `[3, 4, 5]` | connection platform values that get no skins (structures, items, skin-change messages). Measured on real consoles: `1` PC (GeForce Now too), `3` Xbox Series X, `4` Xbox Series S, `5` PS5. Example, Series S only: `[4]`. Listing `1` would hide skins from PC players. Needs `ReadConnectionPlatform` |
 | `BlockSkinsForUnknownPlatforms` | `true` | what happens to a platform value that is not 1, 3, 4 or 5 and is not listed above (2, 6, unset, a new one, or unreadable): `true` = no skins, `false` = skins shown |
 | `UnequipSkinItemsForConsoles` | `true` | skin items worn on a character (outfit pieces from the cosmetics tab, e.g. the Dapper set) are left out of the equipped list while a console viewer's request is built, then put back at once; PC viewers untouched; same `ServerRequestItems` hook; needs `ReadConnectionPlatform` |
-| `DeferStructureSkins_Seconds` | `0` | EXPERIMENTAL: PC players get skinned structures plain first; after this delay each player's queue is released `ReleaseStructureSkinsPerSecond` at a time and each structure is sent again with its skin; consoles unaffected; 0 = off |
-| `ReleaseStructureSkinsPerSecond` | `50` | structure skins released per second per PC player (1 - 5000) |
-| `ProbeClientRpcs` | `false` | count item / skin / cosmetic / equipment RPCs sent to console connections, by function and target class; probe only. Test servers only |
-| `ProbeItemRequests` | `false` | log who asks for which items (platform of the viewer, equipped gear or not, skinned item count) and count skinned items built outside any request; hooks `UPrimalInventoryComponent::ServerRequestItems`; probe only, changes nothing. Test servers only |
+| `PCStructureSkinsDelay_Seconds` | `0` | PC skin delay, 0 = off (0 - 600). Shortens logins at heavily skinned bases: PC players see skinned structures plain for this many seconds after the first skinned structure reaches them, then the skins fill in gradually; structures coming into range later fill in the same way; consoles unaffected. Set it a little above your usual login time. Called `DeferStructureSkins_Seconds` before 0.7 (the old name still works) |
+| `PCStructureSkinsPerSecond` | `50` | structure skins filled in per second per PC player once the delay has passed (1 - 5000). Called `ReleaseStructureSkinsPerSecond` before 0.7 (the old name still works) |
 | `TreatAsConsolePlayers` | `[]` | testing only: EOS IDs whose connection is handled as a console whatever platform it reports, so the console path can be tested from a PC; leave empty on live |
-| `ReadConnectionPlatform` | `true` | read `UNetConnection::ConnectionPlatform` for each player; turn off if it ever misbehaves |
-| `LogProbeSummary` | `false` | write a periodic probe summary to the log |
-| `SummaryInterval_Seconds` | `30` | seconds per counter and detail budget window (5 - 3600). Also the log interval when `LogProbeSummary` is on |
-| `MaxDetailLinesPerSummary` | `50` | cap on example lines per summary (0 - 1000) |
+| `ReadConnectionPlatform` | `true` | read `UNetConnection::ConnectionPlatform` for each viewer's connection; the platform blocking needs it. Turn off only if it ever misbehaves (every connection then counts as unknown) |
+| `SummaryInterval_Seconds` | `30` | seconds between resets of the `Status` counters and of the per-event log limit (5 - 3600) |
+| `MaxDetailLinesPerSummary` | `50` | cap on per-event log lines per `SummaryInterval_Seconds` (0 - 1000); 0 = counters only |
 | `ScanActorsPerTick` | `20000` | actors Scan / Strip check per second (100 - 1000000) |
 | `EnableStrip` | `false` | master switch for `Strip confirm`, `StripTribe confirm`, `Restore` and `StripOnMapLoad`; not needed for `/stripskins` |
 | `StripMode` | `All` | `All` strips custom and official structure skins; `CustomOnly` strips custom cosmetics only |
@@ -135,7 +127,8 @@ not in the AsaApi headers and are read by name. On a first run, check that Scan'
 right (and that its sanity line `HasAppliedCustomCosmetic check` shows 0 mismatches) before any `Strip confirm`.
 
 `config.commented.json` holds the same values with comments. A key left out of `config.json` takes the default shown
-above. A bad config never stops the plugin from loading: at startup it runs on safe fallback settings (see
+above. Keys from before 0.7 that were renamed still work and get a warning at startup; removed probe keys are
+ignored. A bad config never stops the plugin from loading: at startup it runs on safe fallback settings (see
 Troubleshooting), and a failed `Reload` keeps the settings it already had. Updating keeps your existing `config.json`,
 so compare it with the new one: a key you already have keeps your value.
 
@@ -202,36 +195,29 @@ Copy the `out\CosmeticsDisabler\` folder to `ShooterGame\Binaries\Win64\ArkApi\P
 no other plugin. The server needs the Visual C++ runtime that AsaApi itself requires (see the ASABinaries repo). The
 MariaDB client library is linked into the DLL, so a database needs no extra files on the server.
 
-The startup line `CosmeticsDisabler 0.6.0 loaded: ...` confirms the version. When updating, compare your `config.json`
+The startup line `CosmeticsDisabler 0.7.0 loaded: ...` confirms the version. When updating, compare your `config.json`
 with the new one (see Config).
 
 ## What to look for
 
 On a first install:
 
-1. The startup log shows `CosmeticsDisabler 0.6.0 loaded` and `Hooks: ... ok` for every hook (see Troubleshooting if one
+1. The startup log shows `CosmeticsDisabler 0.7.0 loaded` and `Hooks: ... ok` for every hook (see Troubleshooting if one
    says `FAILED`).
 2. A console player near skinned structures sees them plain, and a PC player sees the skins. To see it in the log,
-   switch `ProbeStructureChannels` and `LogProbeSummary` on for a while. The summary line shows `blanked for console` above 0 while a console
-   player is near skinned structures. Switch it off again afterwards.
+   run `CosmeticsDisabler.Status` while a console player is near skinned structures: `blanked for blocked viewers:
+   structures` is above 0.
 3. Before any strip, run `CosmeticsDisabler.Scan` and check the official/custom counts look right and the
    `HasAppliedCustomCosmetic check` line shows 0 mismatches.
 4. Watch the usual server performance numbers for a day. The console blocking hooks run for every replicated actor on
    every connection; on a live map (Astraeos) the 0.6.0 build showed no hitches of its own.
 
-With the probes on (test servers):
-
-- `ProbePlayers`: does each tester's `connection=` value match their device (1 PC, 3 Xbox Series X, 4 Xbox Series S,
-  5 PS5)? `crossplay=` usually stays `Unknown`.
-- `ProbeItems`: do the `items with skin` counters move when a player opens an inventory with a cosmetic in it?
-- `ProbeStructureMessages`: after applying a skin to a structure, does a `structure skin message` line appear?
-- `ProbeItemEntry` with the item strips on: a skinned item from a transmitter or obelisk shows
-  `InitFromNetInfo ... removed=yes`, and one from the save shows `item loaded from save: ... removed=yes` with
-  `weaponTemplate` back to the plain class. Patrol Thralls should show no `removed=yes`.
+To test the console path from a PC, add your EOS ID to `TreatAsConsolePlayers` on a test server and relog: skinned
+structures, worn outfits, applied item skins and held mod-skinned weapons show plain, and `Status` counts them.
 
 ## Tests
 
-`tests\logic_tests.cpp` tests the game-free logic in `src\ProbeLogic.h` (config parsing, counters, formatting).
+`tests\logic_tests.cpp` tests the game-free logic in `src\CosmeticsLogic.h` (config parsing, counters, formatting).
 It needs no game and no Windows:
 
 ```
@@ -240,8 +226,8 @@ logic_tests.exe configs\config.json --shipped
 logic_tests.exe configs\config.commented.json --shipped
 ```
 
-`--shipped` also checks the shipped defaults: console blocking on, probes, strips and player commands off, no database
-credentials and an empty `TreatAsConsolePlayers`. Point `/I` at your shared AsaApi checkout if you use one.
+`--shipped` also checks the shipped defaults: console blocking on, PC skin delay, strips and player commands off, no
+database credentials, an empty `TreatAsConsolePlayers`, and no renamed or removed keys. Point `/I` at your shared AsaApi checkout if you use one.
 
 ## Console viewers (`BlockStructureSkinsForConsoles`, `BlockItemSkinsForConsoles`, `UnequipSkinItemsForConsoles`)
 
@@ -262,14 +248,15 @@ Things to know:
 - Structures: verified with real connections. PC and GeForce Now keep skins; Xbox Series X, Series S and PS5 see none,
   including skins applied while they were in range.
 - Items: verified with PC players handled as consoles (`TreatAsConsolePlayers`): worn outfits, applied skins, mod shirt
-  and mod sword hidden, and the test client started no mod download. Not yet verified with a real console.
-- Hair, eyebrow and facial hair mod cosmetics are not blanked (`ProbePlayers` only counts them).
+  and mod sword hidden, and the test client started no mod download. A sword with a mod skin held by a PC player was not
+  visible to a player handled as a console. Not yet verified with a real console.
+- Hair, eyebrow and facial hair mod cosmetics are not blanked.
 - A connection whose platform cannot be read is handled as a console.
 - A console player who applies a skin sees the item plain. That is intended, not a bug.
 - Official skins that swap the weapon class (for example the Cutlass on a sword) stay visible: there is one weapon actor
   for everyone, so its class cannot differ per viewer. These models ship with the game; nothing is downloaded.
 - The held-weapon blanking runs on every replication of a held skinned weapon (about 15 to 28 times a second per weapon
-  and console viewer). It is logged once per weapon and viewer; the summary counts every pass as `held weapons N`.
+  and console viewer). It is logged once per weapon and viewer; `Status` counts every pass as `held weapons N`.
 - The mod cosmetic id fields (`FItemNetInfo.CustomCosmeticModSkinReplacementID`, `...VariantID`) are read through the
   offsets cache; AsaApi's headers do not list them. They must be in the server's cache.
 - Empty `TreatAsConsolePlayers` on live servers; it is for testing only.
@@ -278,14 +265,14 @@ Things to know:
 
 - **`CONFIG NOT LOADED` in the log at startup**: `config.json` could not be read (bad JSON or a bad value, the message
   names it; keys are case-sensitive, so `database` instead of `Database` counts). The plugin then runs on fallback
-  settings: the console blocking switches on, everything else off (strips, player commands, probes, defer), so a typo
+  settings: the console blocking switches on, everything else off (strips, player commands, PC skin delay), so a typo
   never lets skins through to consoles. Trailing commas are not allowed in the JSON. The
   error is repeated in the log every minute until `config.json` is fixed and `CosmeticsDisabler.Reload` succeeds. A failed
   Reload on a running server keeps the settings it already had.
 
 - **Log says `Hooks: ... FAILED`:** AsaApi could not resolve that function in its offsets cache (for example after a
   game update). The other hooks still run. Update the cache as usual.
-- **No counters move:** check the plugin log folder for `Hooks: ... ok`, and that the matching `Probe...` switch is `true`.
+- **No counters move in `Status`:** check the startup log for `ok` on every `Hook` line, and that the matching switch is on.
 - **`refused, EnableStrip is false in config.json`:** `Strip confirm`, `StripTribe confirm` and `Restore` need
   `EnableStrip: true`; set it, run `CosmeticsDisabler.Reload`, and switch it off again afterwards if you like.
 - **A player still sees skins after `/hideskins`:** they need to relog. With database storage and a map change, one more
@@ -296,7 +283,7 @@ Things to know:
 ## Files
 
 - `src\Main.cpp` - hooks, commands, scan, player commands, plugin entry points
-- `src\ProbeLogic.h` - config parsing, counters, formatting, preference list, SQL text (no game types)
+- `src\CosmeticsLogic.h` - config parsing, counters, formatting, preference list, SQL text (no game types)
 - `src\Database.h` - MariaDB Connector/C wrapper and background worker (only used with `PlayerPreferenceStorage: "Database"`)
 - `configs\` - `config.json`, `config.commented.json`, `PluginInfo.json`
 - `tests\logic_tests.cpp` - stand-alone tests

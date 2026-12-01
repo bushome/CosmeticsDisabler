@@ -11,7 +11,7 @@
   </ItemGroup>
   <ItemGroup>
     
-    <ClInclude Include="src\ProbeLogic.h" />
+    <ClInclude Include="src\CosmeticsLogic.h" />
     <ClInclude Include="src\Database.h" />
   </ItemGroup>
   <ItemGroup>

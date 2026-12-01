@@ -1,7 +1,7 @@
 #pragma once
 
-// Pure logic for CosmeticsDisabler: config parsing, skin classification, strip policy, backup lines,
-// counters and formatting.
+// Pure logic for CosmeticsDisabler: config parsing, skin classification, strip and blocking policy, backup lines,
+// status counters and formatting.
 //
 // This header deliberately has no dependency on the game or on server API game types (only on the
 // nlohmann json.hpp that ships with AsaApi), so it can be compiled and unit-tested on any machine.
@@ -20,7 +20,7 @@
 
 #include "json.hpp"
 
-namespace CosmeticsProbe
+namespace CosmeticsLogic
 {
 	inline std::string ToLower(std::string text)
 	{
@@ -51,30 +51,21 @@ namespace CosmeticsProbe
 
 	struct Settings
 	{
-		bool probe_items = false;                // hook the item -> client net info builder
-		bool probe_item_entry = false;           // log skinned items entering an inventory (count only, changes nothing)
-		bool probe_unlocked_cosmetics = false;   // log, once per login, the skin items in the player's own inventory (changes nothing)
 		bool backup_stripped_items = true;       // write a line per item skin removed (items-<time>.jsonl) before removing it
 		bool strip_items_on_load = false;        // remove the skin (game removal call) from items as they are rebuilt from the save
 		bool strip_items_on_entry = false;       // blank the skin in item data before an item is built (restores, transfers, drops)
-		bool probe_players = false;              // hook character pre-replication (hair/eyebrow/facial hair ids)
-		bool probe_structure_messages = false;   // hook the structure skin multicast
-		bool read_connection_platform = true;    // read UNetConnection::ConnectionPlatform (a byte) for each character's player
+		bool read_connection_platform = true;    // read UNetConnection::ConnectionPlatform (a byte) for each viewer's connection
 		bool block_structure_skins_for_consoles = true;  // blank structure skins on console connections only (ReplicateActor)
-		bool probe_structure_channels = false;   // count skinned structures replicated per connection platform (ReplicateActor)
 		bool block_item_skins_for_consoles = true;  // blank item skins in the item data sent to console viewers only (ServerRequestItems)
 		bool unequip_skin_items_for_consoles = true;  // EXPERIMENTAL: equipped skin items (bIsItemSkin) are sent to console viewers as not equipped
-		bool probe_client_rpcs = false;          // count remote functions sent to console connections whose name mentions items/skins/cosmetics/equipment (probe)
-		bool probe_item_requests = false;        // hook UPrimalInventoryComponent::ServerRequestItems: who asks for items, equipped gear or not (probe only)
 		std::vector<int> block_skins_for_platforms = {3, 4, 5}; // connection platform values that get no skins (3 Series X, 4 Series S, 5 PS5)
 		bool block_skins_for_unknown_platforms = true;          // platform values that are not 1, 3, 4 or 5 (2, 6, others, unread) get no skins either
 		std::vector<std::string> treat_as_console_players; // testing: EOS IDs whose connection counts as a console
-		bool log_probe_summary = false;          // write probe totals at the end of each window
-		int summary_interval_seconds = 30;       // how often the counters and detail budget reset
-		int max_detail_lines_per_summary = 50;   // cap on individual "seen one" log lines per summary window
+		int summary_interval_seconds = 30;       // how often the Status counters and the per-event log limit reset
+		int max_detail_lines_per_summary = 50;   // cap on per-event log lines (blocked applies, blanked items, item strips) per interval
 		int scan_actors_per_tick = 20000;        // actors looked at per timer tick by Scan / Strip
-		int defer_structure_skins_seconds = 0;  // EXPERIMENTAL: PC connections get skinned structures plain, released after this delay (0 = off)
-		int release_structure_skins_per_second = 50; // queued structure skins released per second per PC connection
+		int pc_structure_skins_delay_seconds = 0;   // PC players see skinned structures plain for this long after their first one, then the skins fill in (0 = off)
+		int pc_structure_skins_per_second = 50;     // structure skins filled in per second per PC player after the delay
 
 		bool enable_strip = false;               // Strip with "confirm" and Restore do nothing unless this is true
 		std::string strip_mode = "All";          // "All" (custom + official skins) or "CustomOnly"
@@ -113,16 +104,13 @@ namespace CosmeticsProbe
 	}
 
 	// Used when config.json cannot be read at load: the defaults, but with the console blocking ON, so a typo in the
-	// config never quietly sends skins to consoles. Everything else (strips, player commands, probes) stays off.
+	// config never quietly sends skins to consoles. Everything else (strips, player commands, the PC skin delay) stays off.
 	inline Settings SafeFallbackSettings()
 	{
 		Settings s;
 		s.read_connection_platform = true;
 		s.block_structure_skins_for_consoles = true;
 		s.block_item_skins_for_consoles = true;
-		s.probe_items = false;
-		s.probe_players = false;
-		s.probe_structure_messages = false;
 		return s;
 	}
 
@@ -201,19 +189,11 @@ namespace CosmeticsProbe
 			throw std::runtime_error("config.json must contain a JSON object");
 
 		Settings s;
-		s.probe_items = detail::ReadBool(root, "ProbeItems", s.probe_items);
-		s.probe_item_entry = detail::ReadBool(root, "ProbeItemEntry", s.probe_item_entry);
-		s.probe_unlocked_cosmetics = detail::ReadBool(root, "ProbeUnlockedCosmetics", s.probe_unlocked_cosmetics);
 		s.strip_items_on_entry = detail::ReadBool(root, "StripItemsOnEntry", s.strip_items_on_entry);
 		s.strip_items_on_load = detail::ReadBool(root, "StripSavedItems", s.strip_items_on_load);
 		s.backup_stripped_items = detail::ReadBool(root, "BackupStrippedItems", s.backup_stripped_items);
-		s.probe_players = detail::ReadBool(root, "ProbePlayers", s.probe_players);
-		s.probe_structure_messages = detail::ReadBool(root, "ProbeStructureMessages", s.probe_structure_messages);
 		s.read_connection_platform = detail::ReadBool(root, "ReadConnectionPlatform", s.read_connection_platform);
 		s.block_structure_skins_for_consoles = detail::ReadBool(root, "BlockStructureSkinsForConsoles", s.block_structure_skins_for_consoles);
-		s.probe_structure_channels = detail::ReadBool(root, "ProbeStructureChannels", s.probe_structure_channels);
-		s.probe_item_requests = detail::ReadBool(root, "ProbeItemRequests", s.probe_item_requests);
-		s.probe_client_rpcs = detail::ReadBool(root, "ProbeClientRpcs", s.probe_client_rpcs);
 		s.unequip_skin_items_for_consoles = detail::ReadBool(root, "UnequipSkinItemsForConsoles", s.unequip_skin_items_for_consoles);
 		s.block_item_skins_for_consoles = detail::ReadBool(root, "BlockItemSkinsForConsoles", s.block_item_skins_for_consoles);
 		if (root.contains("BlockSkinsForPlatforms"))
@@ -232,12 +212,14 @@ namespace CosmeticsProbe
 			}
 		}
 		s.block_skins_for_unknown_platforms = detail::ReadBool(root, "BlockSkinsForUnknownPlatforms", s.block_skins_for_unknown_platforms);
-		s.log_probe_summary = detail::ReadBool(root, "LogProbeSummary", s.log_probe_summary);
 		s.summary_interval_seconds = detail::ReadInt(root, "SummaryInterval_Seconds", s.summary_interval_seconds, 5, 3600);
 		s.max_detail_lines_per_summary = detail::ReadInt(root, "MaxDetailLinesPerSummary", s.max_detail_lines_per_summary, 0, 1000);
 		s.scan_actors_per_tick = detail::ReadInt(root, "ScanActorsPerTick", s.scan_actors_per_tick, 100, 1000000);
-		s.defer_structure_skins_seconds = detail::ReadInt(root, "DeferStructureSkins_Seconds", s.defer_structure_skins_seconds, 0, 600);
-		s.release_structure_skins_per_second = detail::ReadInt(root, "ReleaseStructureSkinsPerSecond", s.release_structure_skins_per_second, 1, 5000);
+		// Names before 0.7 (DeferStructureSkins_Seconds, ReleaseStructureSkinsPerSecond) are still read when the new one is absent.
+		s.pc_structure_skins_delay_seconds = detail::ReadInt(root, root.contains("PCStructureSkinsDelay_Seconds") ? "PCStructureSkinsDelay_Seconds"
+			: "DeferStructureSkins_Seconds", s.pc_structure_skins_delay_seconds, 0, 600);
+		s.pc_structure_skins_per_second = detail::ReadInt(root, root.contains("PCStructureSkinsPerSecond") ? "PCStructureSkinsPerSecond"
+			: "ReleaseStructureSkinsPerSecond", s.pc_structure_skins_per_second, 1, 5000);
 
 		s.enable_strip = detail::ReadBool(root, "EnableStrip", s.enable_strip);
 		s.strip_per_tick = detail::ReadInt(root, "StripPerTick", s.strip_per_tick, 1, 1000);
@@ -549,7 +531,7 @@ namespace CosmeticsProbe
 	// Counting helpers
 	// ------------------------------------------------------------------------------------------
 
-	// Hands out a fixed number of "log this individual event" tokens per summary window, so a busy
+	// Hands out a fixed number of "log this individual event" tokens per interval (SummaryInterval_Seconds), so a busy
 	// server cannot flood the log.
 	class DetailBudget
 	{
@@ -617,34 +599,6 @@ namespace CosmeticsProbe
 	private:
 		std::map<std::string, long long> counts_;
 	};
-
-	// Label for AShooterCharacter::GetCrossplayPlatform() (ECrossplayPlatform::Type: 0 Unknown, 1 Windows, 2 XSX, 3 PS5).
-	inline std::string PlatformLabel(int platform)
-	{
-		switch (platform)
-		{
-		case 0: return "Unknown";
-		case 1: return "Windows";
-		case 2: return "XSX";
-		case 3: return "PS5";
-		default: return "Other(" + std::to_string(platform) + ")";
-		}
-	}
-
-	// Label for UNetConnection::ConnectionPlatform (a byte), as observed by another operator's monitor:
-	// 1 = "PC", 2 = "Xbox" (unclear), 3 = "PS5", 4 = Xbox Series (S and X both report 4), 5 = probably PS5, 6 = unknown.
-	// -1 means the value could not be read. Series S and Series X cannot be told apart.
-	// Platform group of a UNetConnection::ConnectionPlatform byte: 1 = PC, 2 - 5 = console (Xbox / PS5 values seen),
-	// anything else = unknown (a later platform-aware mode treats unknown as console).
-	enum class PlatformGroup { PC, Console, Unknown };
-	inline PlatformGroup GroupOfPlatform(int platform)
-	{
-		if (platform == 1)
-			return PlatformGroup::PC;
-		if (platform >= 2 && platform <= 5)
-			return PlatformGroup::Console;
-		return PlatformGroup::Unknown;
-	}
 
 	// Testing override: a player listed in TreatAsConsolePlayers is handled as a console player, whatever the
 	// connection reports, so the console path can be tested from a PC. EOS IDs compare case-insensitively.
@@ -806,11 +760,6 @@ namespace CosmeticsProbe
 		return "DELETE FROM `" + table + "` WHERE `eos_id` = '" + ToLower(eos_id) + "'";
 	}
 
-	inline PlatformGroup EffectiveGroup(int platform, bool treated_as_console)
-	{
-		return treated_as_console ? PlatformGroup::Console : GroupOfPlatform(platform);
-	}
-
 	// True when a connection gets no skins. A player in TreatAsConsolePlayers / opted in with /hideskins is always blocked.
 	// Otherwise the platform value decides: listed in BlockSkinsForPlatforms = blocked; 1, 3, 4 and 5 not listed = shown;
 	// any other value (2, 6, unset, unread = -1) follows BlockSkinsForUnknownPlatforms. Platform 1 (PC) is only blocked
@@ -851,6 +800,8 @@ namespace CosmeticsProbe
 		};
 	}
 
+	// Log label for UNetConnection::ConnectionPlatform (a byte): 1 PC (GeForce Now too), 3 Xbox Series X, 4 Xbox Series S,
+	// 5 PS5; -1 = not read.
 	inline std::string ConnectionPlatformLabel(int platform)
 	{
 		switch (platform)
@@ -871,76 +822,68 @@ namespace CosmeticsProbe
 	// 0 and -1 are "none" (a server test showed every character reporting -1 when nothing is applied).
 	inline bool HasCosmeticId(long long id) { return id > 0; }
 
-	// Everything the probe counts between two summaries.
+	// What the plugin did since the last interval reset (shown by the Status command).
 	struct Counters
 	{
-		long long items_to_client = 0;        // GetItemNetInfo(true) calls
-		long long items_with_skin = 0;        //   ... whose result carried an ItemSkinTemplate
-		long long items_with_mod_id = 0;      //   ... whose item has a custom cosmetic mod skin id
-		long long items_with_custom_data = 0; //   ... whose result carried CustomItemDatas entries
-		long long character_prerep = 0;       // AShooterCharacter.PreReplication calls
-		long long character_with_cosmetic = 0;//   ... where a hair/eyebrow/facial hair mod id was set
-		long long skin_messages = 0;          // APrimalStructure.MultiHandleSkinNetMessage calls
-		long long skin_sets = 0;              // APrimalStructure.SetStructureSkin calls (every call, blocked or not)
-		long long skin_rpc_withheld = 0;      // skin change multicasts not sent to a console connection
-		KeyCounter set_skin_classes;          // skin classes passed to SetStructureSkin
-		KeyCounter skin_classes;              // item skin class names seen going to clients
-		KeyCounter mod_ids;                   // cosmetic mod ids seen (items, characters)
-		KeyCounter platforms;                 // GetCrossplayPlatform() of characters carrying a cosmetic
-		KeyCounter connection_platforms;      // ConnectionPlatform of every character's player (once per window)
-		KeyCounter message_names;             // structure skin message names
-		KeyCounter message_structures;        // structure classes receiving skin messages
-		long long items_filtered = 0;         // items whose client copy had its skin blanked
-		long long items_custom_data_cleared = 0; // ... and whose custom data was cleared too
-		long long skin_applies_blocked = 0;   // structure skin applications refused
-		KeyCounter blocked_skin_classes;
-		long long item_requests = 0;          // ServerRequestItems calls (probe)
-		long long item_requests_equipped = 0; //   ... asking for equipped gear
-		long long request_items = 0;          // GetItemNetInfo(true) results built inside a request
-		long long request_items_skinned = 0;  //   ... that carried a skin or mod cosmetic id
-		long long outside_items = 0;          // GetItemNetInfo(true) results built outside any request
-		long long outside_items_skinned = 0;  //   ... that carried a skin or mod cosmetic id
-		long long skin_items_unequipped = 0;  // equipped skin items sent to a console viewer as not equipped
-		KeyCounter unequipped_skin_classes;   // ... by item class
-		long long items_blanked_for_console = 0; // item skins blanked in the copy sent to a console viewer
-		long long item_mod_ids_blanked_for_console = 0; // mod cosmetic ids cleared in the copy sent to a console viewer
-		long long weapon_skins_blanked_for_console = 0; // held weapon actors replicated to a console with skin/mod blanked
-		KeyCounter request_viewers;           // viewer platform + equipped flag + skinned items of each request
-		KeyCounter console_rpcs;              // remote functions (item/skin/cosmetic/equip names) sent to console connections
-		KeyCounter equipped_item_classes;     // item classes sent in equipped-gear requests (what other characters wear), skinned or not
+		long long structure_skins_blanked_for_console = 0; // structure replications sent to a blocked viewer with the skin blanked
+		long long items_blanked_for_console = 0;           // item skins blanked in the copy sent to a blocked viewer
+		long long item_mod_ids_blanked_for_console = 0;    //   ... of which mod cosmetic ids
+		long long weapon_skins_blanked_for_console = 0;    // held weapon replications sent to a blocked viewer with skin/mod blanked
+		long long skin_rpc_withheld = 0;                   // skin change multicasts not sent to a blocked viewer
+		long long skin_items_unequipped = 0;               // equipped skin items sent to a blocked viewer as not equipped
+		KeyCounter unequipped_skin_classes;                //   ... by item class
+		long long items_filtered = 0;                      // FilterItems: item skins blanked in the copy sent to any client
+		long long items_custom_data_cleared = 0;           // FilterItemCustomData: custom data cleared on a client copy
+		long long skin_applies_blocked = 0;                // BlockSkinApply: structure skin applications refused
+		long long item_skin_applies_blocked = 0;           // BlockSkinApply: item skin applications refused
+		KeyCounter blocked_skin_classes;                   //   ... by skin class
+		long long items_stripped_on_entry = 0;             // StripItemsOnEntry: skins removed from incoming item data
+		long long items_stripped_on_load = 0;              // StripSavedItems: skins removed from items loaded from the save
+		long long item_mod_ids_cleared_on_load = 0;        // StripSavedItems: mod cosmetic ids cleared on loaded items
 
 		void Clear() { *this = Counters{}; }
 	};
 
-	inline std::string FormatSummary(const Counters& c, int window_seconds)
+	inline std::string FormatStatus(const Counters& c, int window_seconds)
 	{
-		std::string out = "Probe summary (last " + std::to_string(window_seconds) + " s)\n";
-		out += "  items to clients: " + std::to_string(c.items_to_client) + ", with skin: " + std::to_string(c.items_with_skin)
-			+ ", with mod id: " + std::to_string(c.items_with_mod_id) + ", with custom data: " + std::to_string(c.items_with_custom_data) + "\n";
-		out += "  item skin classes: " + c.skin_classes.Format(8) + "\n";
-		out += "  character pre-replications: " + std::to_string(c.character_prerep) + ", carrying a cosmetic: "
-			+ std::to_string(c.character_with_cosmetic) + "\n";
-		out += "  crossplay platform of cosmetic carriers: " + c.platforms.Format(6) + "\n";
-		out += "  connection platform of all characters: " + c.connection_platforms.Format(8) + "\n";
-		out += "  cosmetic mod ids: " + c.mod_ids.Format(8) + "\n";
-		out += "  structure skin messages: " + std::to_string(c.skin_messages) + ", names: " + c.message_names.Format(6)
-			+ ", structures: " + c.message_structures.Format(6);
-		out += "\n  structure skin sets: " + std::to_string(c.skin_sets) + " " + c.set_skin_classes.Format(6)
-			+ ", withheld from consoles: " + std::to_string(c.skin_rpc_withheld);
-		out += "\n  filtered: items " + std::to_string(c.items_filtered) + " (custom data cleared " + std::to_string(c.items_custom_data_cleared)
-			+ "), structure skin applications blocked " + std::to_string(c.skin_applies_blocked) + ": " + c.blocked_skin_classes.Format(6);
-		if (c.item_requests > 0 || c.outside_items > 0 || c.items_blanked_for_console > 0 || c.skin_items_unequipped > 0 || c.weapon_skins_blanked_for_console > 0)
-		{
-			out += "\n  item requests: " + std::to_string(c.item_requests) + " (equipped " + std::to_string(c.item_requests_equipped)
-				+ "), items built inside requests: " + std::to_string(c.request_items) + " (skinned " + std::to_string(c.request_items_skinned)
-				+ "), outside requests: " + std::to_string(c.outside_items) + " (skinned " + std::to_string(c.outside_items_skinned) + ")"
-				+ ", blanked for consoles: " + std::to_string(c.items_blanked_for_console) + " (mod ids " + std::to_string(c.item_mod_ids_blanked_for_console) + ", held weapons " + std::to_string(c.weapon_skins_blanked_for_console) + ")"
-				+ ", skin items unequipped for consoles: " + std::to_string(c.skin_items_unequipped) + " " + c.unequipped_skin_classes.Format(8);
-			out += "\n  request viewers: " + c.request_viewers.Format(8);
-			out += "\n  equipped item classes: " + c.equipped_item_classes.Format(12);
-		}
-		if (c.console_rpcs.Distinct() > 0)
-			out += "\n  item/skin RPCs to consoles: " + c.console_rpcs.Format(16);
+		std::string out = "Status (last " + std::to_string(window_seconds) + " s)\n";
+		out += "  blanked for blocked viewers: structures " + std::to_string(c.structure_skins_blanked_for_console) + ", items "
+			+ std::to_string(c.items_blanked_for_console) + " (mod ids " + std::to_string(c.item_mod_ids_blanked_for_console) + "), held weapons "
+			+ std::to_string(c.weapon_skins_blanked_for_console) + ", skin change messages withheld " + std::to_string(c.skin_rpc_withheld)
+			+ ", worn skin items unequipped " + std::to_string(c.skin_items_unequipped) + " " + c.unequipped_skin_classes.Format(6) + "\n";
+		out += "  FilterItems: " + std::to_string(c.items_filtered) + " (custom data cleared " + std::to_string(c.items_custom_data_cleared) + ")\n";
+		out += "  BlockSkinApply: structures " + std::to_string(c.skin_applies_blocked) + ", items " + std::to_string(c.item_skin_applies_blocked) + " "
+			+ c.blocked_skin_classes.Format(6) + "\n";
+		out += "  item strips: on entry " + std::to_string(c.items_stripped_on_entry) + ", on load " + std::to_string(c.items_stripped_on_load)
+			+ " (mod ids cleared " + std::to_string(c.item_mod_ids_cleared_on_load) + ")";
+		return out;
+	}
+
+	// Config keys from before 0.7 that were renamed; the old name is still read when the new one is absent.
+	inline std::vector<std::pair<std::string, std::string>> RenamedKeysInUse(const nlohmann::json& root)
+	{
+		static const std::pair<const char*, const char*> renamed[] = {
+			{"DeferStructureSkins_Seconds", "PCStructureSkinsDelay_Seconds"},
+			{"ReleaseStructureSkinsPerSecond", "PCStructureSkinsPerSecond"},
+		};
+		std::vector<std::pair<std::string, std::string>> out;
+		if (root.is_object())
+			for (const auto& [old_name, new_name] : renamed)
+				if (root.contains(old_name) && !root.contains(new_name))
+					out.emplace_back(old_name, new_name);
+		return out;
+	}
+
+	// Config keys of the investigation probes removed in 0.7; ignored when present.
+	inline std::vector<std::string> RetiredKeysInUse(const nlohmann::json& root)
+	{
+		static const char* const retired[] = {"ProbeItems", "ProbeItemEntry", "ProbeItemRequests", "ProbePlayers", "ProbeStructureChannels",
+			"ProbeStructureMessages", "ProbeClientRpcs", "ProbeUnlockedCosmetics", "LogProbeSummary"};
+		std::vector<std::string> out;
+		if (root.is_object())
+			for (const char* key : retired)
+				if (root.contains(key))
+					out.emplace_back(key);
 		return out;
 	}
 
@@ -986,4 +929,4 @@ namespace CosmeticsProbe
 				+ std::to_string(r.strip_failed) + ", kept " + std::to_string(r.kept_allowed);
 		return out;
 	}
-} // namespace CosmeticsProbe
+} // namespace CosmeticsLogic

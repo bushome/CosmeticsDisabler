@@ -1,4 +1,4 @@
-// Stand-alone tests for src/ProbeLogic.h. No game, AsaApi DLL or Windows needed.
+// Stand-alone tests for src/CosmeticsLogic.h. No game, AsaApi DLL or Windows needed.
 //
 // Build and run from the project folder (any C++20 compiler):
 //   cl /std:c++20 /EHsc /I extern\AsaApi\AsaApi\Core\Public /I src tests\logic_tests.cpp && logic_tests.exe configs\config.json
@@ -13,9 +13,9 @@
 #include <iostream>
 #include <string>
 
-#include "ProbeLogic.h"
+#include "CosmeticsLogic.h"
 
-using namespace CosmeticsProbe;
+using namespace CosmeticsLogic;
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -42,8 +42,7 @@ static nlohmann::json Parse(const std::string& text) { return nlohmann::json::pa
 static void TestSettings()
 {
 	const Settings d = ParseSettings(Parse("{}"));
-	CHECK(!d.probe_items && !d.probe_players && !d.probe_structure_messages);   // probes default off
-	CHECK(!d.probe_item_entry && !d.strip_items_on_entry && !d.probe_unlocked_cosmetics);
+	CHECK(!d.strip_items_on_entry && !d.strip_items_on_load);   // item strips default off
 	{
 		Settings on;
 		on.strip_items_on_entry = true;
@@ -90,27 +89,32 @@ static void TestSettings()
 		ld.allow_skin_classes = {"PrimalItemSkin_Cutlass_Sword_C"};
 		CHECK(!ShouldStripItemOnLoad(ld, "primalitemskin_cutlass_sword_c", 1234567890));
 	}
-	CHECK(ParseSettings(Parse(R"({"ProbeItemEntry": true})")).probe_item_entry);
-	CHECK(ParseSettings(Parse(R"({"ProbeUnlockedCosmetics": true})")).probe_unlocked_cosmetics);
-	CHECK(!d.probe_structure_channels);
-	CHECK(ParseSettings(Parse(R"({"ProbeStructureChannels": true})")).probe_structure_channels);
-	CHECK(!d.probe_item_requests);
 	CHECK(d.block_item_skins_for_consoles && d.block_structure_skins_for_consoles);   // console blocking defaults on
-	CHECK(!d.probe_client_rpcs);
 	CHECK(d.unequip_skin_items_for_consoles);
 	CHECK(!ParseSettings(Parse(R"({"UnequipSkinItemsForConsoles": false})")).unequip_skin_items_for_consoles);
 	CHECK(!ParseSettings(Parse(R"({"BlockItemSkinsForConsoles": false})")).block_item_skins_for_consoles);
-	CHECK(d.defer_structure_skins_seconds == 0);
-	CHECK(d.release_structure_skins_per_second == 50);
-	CHECK(ParseSettings(Parse(R"({"ReleaseStructureSkinsPerSecond": 200})")).release_structure_skins_per_second == 200);
-	CHECK(Throws([] { ParseSettings(Parse(R"({"ReleaseStructureSkinsPerSecond": 0})")); }));
-	CHECK(ParseSettings(Parse(R"({"DeferStructureSkins_Seconds": 15})")).defer_structure_skins_seconds == 15);
+	CHECK(d.pc_structure_skins_delay_seconds == 0);
+	CHECK(d.pc_structure_skins_per_second == 50);
+	CHECK(ParseSettings(Parse(R"({"PCStructureSkinsPerSecond": 200})")).pc_structure_skins_per_second == 200);
+	CHECK(Throws([] { ParseSettings(Parse(R"({"PCStructureSkinsPerSecond": 0})")); }));
+	CHECK(ParseSettings(Parse(R"({"PCStructureSkinsDelay_Seconds": 15})")).pc_structure_skins_delay_seconds == 15);
+	CHECK(Throws([] { ParseSettings(Parse(R"({"PCStructureSkinsDelay_Seconds": 5000})")); }));
+	// Names before 0.7 still work when the new name is absent; the new name wins when both are there.
+	CHECK(ParseSettings(Parse(R"({"DeferStructureSkins_Seconds": 45})")).pc_structure_skins_delay_seconds == 45);
+	CHECK(ParseSettings(Parse(R"({"ReleaseStructureSkinsPerSecond": 20})")).pc_structure_skins_per_second == 20);
 	CHECK(Throws([] { ParseSettings(Parse(R"({"DeferStructureSkins_Seconds": 5000})")); }));
-	CHECK(ParseSettings(Parse(R"({"ProbeClientRpcs": true})")).probe_client_rpcs);
+	CHECK(ParseSettings(Parse(R"({"DeferStructureSkins_Seconds": 45, "PCStructureSkinsDelay_Seconds": 10})")).pc_structure_skins_delay_seconds == 10);
+	{
+		const auto renamed = RenamedKeysInUse(Parse(R"({"DeferStructureSkins_Seconds": 45, "ReleaseStructureSkinsPerSecond": 20, "PCStructureSkinsPerSecond": 30})"));
+		CHECK(renamed.size() == 1 && renamed[0].first == "DeferStructureSkins_Seconds" && renamed[0].second == "PCStructureSkinsDelay_Seconds");
+		CHECK(RenamedKeysInUse(Parse("{}")).empty());
+		// The probe switches removed in 0.7 are ignored (no error), and reported so the operator can delete them.
+		const nlohmann::json old_probes = Parse(R"({"ProbeItems": true, "LogProbeSummary": "anything", "ProbeClientRpcs": false})");
+		CHECK(!Throws([&] { ParseSettings(old_probes); }));
+		CHECK(RetiredKeysInUse(old_probes).size() == 3);
+		CHECK(RetiredKeysInUse(Parse("{}")).empty());
+	}
 	CHECK(ParseSettings(Parse(R"({"BlockItemSkinsForConsoles": true})")).block_item_skins_for_consoles);
-	CHECK(ParseSettings(Parse(R"({"ProbeItemRequests": true})")).probe_item_requests);
-	CHECK(GroupOfPlatform(1) == PlatformGroup::PC);
-	CHECK(GroupOfPlatform(4) == PlatformGroup::Console && GroupOfPlatform(3) == PlatformGroup::Console && GroupOfPlatform(5) == PlatformGroup::Console);
 	{
 		const Settings tc = ParseSettings(Parse(R"({"TreatAsConsolePlayers": ["0002841F112C4CEE8F3C828460BA88FF", ""]})"));
 		CHECK(tc.treat_as_console_players.size() == 1);
@@ -118,7 +122,6 @@ static void TestSettings()
 		CHECK(!IsTreatedAsConsole(tc, "00000000000000000000000000000001"));
 		CHECK(!IsTreatedAsConsole(tc, ""));
 		CHECK(!IsTreatedAsConsole(Settings{}, "0002841f112c4cee8f3c828460ba88ff"));
-		CHECK(EffectiveGroup(1, true) == PlatformGroup::Console && EffectiveGroup(1, false) == PlatformGroup::PC);
 		bool threw = false;
 		try { ParseSettings(Parse(R"({"TreatAsConsolePlayers": "abc"})")); } catch (const std::exception&) { threw = true; }
 		CHECK(threw);
@@ -148,9 +151,7 @@ static void TestSettings()
 			CHECK(threw);
 		}
 	}
-	CHECK(GroupOfPlatform(0) == PlatformGroup::Unknown && GroupOfPlatform(6) == PlatformGroup::Unknown && GroupOfPlatform(-1) == PlatformGroup::Unknown);
 	CHECK(d.read_connection_platform);
-	CHECK(!d.log_probe_summary);
 	CHECK(d.summary_interval_seconds == 30);
 	CHECK(d.max_detail_lines_per_summary == 50);
 	CHECK(d.scan_actors_per_tick == 20000);
@@ -162,18 +163,14 @@ static void TestSettings()
 	CHECK(d.strip_on_map_load_delay_seconds == 120 && d.strip_repeat_minutes == 0);
 	CHECK(d.block_skin_apply_message.empty());
 
-	const Settings s = ParseSettings(Parse(R"({"ProbeItems": true, "LogProbeSummary": true, "SummaryInterval_Seconds": 60, // comment
+	const Settings s = ParseSettings(Parse(R"({"SummaryInterval_Seconds": 60, // comment
 		"MaxDetailLinesPerSummary": 0, "Unknown": 1})"));
-	CHECK(s.probe_items && !s.probe_players);
-	CHECK(s.log_probe_summary);
 	CHECK(s.summary_interval_seconds == 60);
 	CHECK(s.max_detail_lines_per_summary == 0);
 
 	CHECK(!ParseSettings(Parse(R"({"ReadConnectionPlatform": false})")).read_connection_platform);
 	CHECK(Throws([] { ParseSettings(Parse(R"({"ReadConnectionPlatform": 1})")); }));
 	CHECK(Throws([] { ParseSettings(Parse("[]")); }));
-	CHECK(Throws([] { ParseSettings(Parse(R"({"ProbeItems": "yes"})")); }));
-	CHECK(Throws([] { ParseSettings(Parse(R"({"LogProbeSummary": "yes"})")); }));
 	CHECK(Throws([] { ParseSettings(Parse(R"({"SummaryInterval_Seconds": 1})")); }));
 	CHECK(Throws([] { ParseSettings(Parse(R"({"SummaryInterval_Seconds": 30.5})")); }));
 	CHECK(Throws([] { ParseSettings(Parse(R"({"ScanActorsPerTick": 99})")); }));
@@ -354,11 +351,6 @@ static void TestKeyCounter()
 
 static void TestPlatform()
 {
-	CHECK(PlatformLabel(0) == "Unknown");
-	CHECK(PlatformLabel(1) == "Windows");
-	CHECK(PlatformLabel(2) == "XSX");
-	CHECK(PlatformLabel(3) == "PS5");
-	CHECK(PlatformLabel(9) == "Other(9)");
 	CHECK(ConnectionPlatformLabel(-1) == "NotRead");
 	CHECK(ConnectionPlatformLabel(1) == "PC(1)");
 	CHECK(ConnectionPlatformLabel(3) == "XboxSeriesX?(3)");
@@ -371,42 +363,28 @@ static void TestPlatform()
 static void TestFormatting()
 {
 	Counters c;
-	c.items_to_client = 10;
-	c.items_with_skin = 3;
-	c.skin_classes.Add("SkinA", 2);
-	c.character_prerep = 7;
-	c.platforms.Add("PS5");
-	c.connection_platforms.Add("XboxSeries(4)");
-	c.items_filtered = 4;
-	c.skin_applies_blocked = 2;
-	c.blocked_skin_classes.Add("StructureSkinCustomBP_C", 2);
-	const std::string text = FormatSummary(c, 30);
-	CHECK(text.find("filtered: items 4 (custom data cleared 0), structure skin applications blocked 2: StructureSkinCustomBP_C x2") != std::string::npos);
-	CHECK(text.find("last 30 s") != std::string::npos);
-	CHECK(text.find("items to clients: 10, with skin: 3") != std::string::npos);
-	CHECK(text.find("SkinA x2") != std::string::npos);
-	CHECK(text.find("PS5 x1") != std::string::npos);
-	CHECK(text.find("connection platform of all characters: XboxSeries(4) x1") != std::string::npos);
-	CHECK(text.find("item requests") == std::string::npos);
-	c.item_requests = 3;
-	c.item_requests_equipped = 2;
-	c.request_items = 40;
-	c.request_items_skinned = 5;
-	c.outside_items = 7;
-	c.outside_items_skinned = 1;
-	c.request_viewers.Add("XboxSeriesS?(4) equipped skinned", 2);
+	c.structure_skins_blanked_for_console = 12;
 	c.items_blanked_for_console = 4;
-	c.equipped_item_classes.Add("PrimalItemArmor_X_C (skinned)", 2);
-	c.console_rpcs.Add("ClientAddActorItem on ShooterPC_C", 3);
+	c.item_mod_ids_blanked_for_console = 1;
+	c.weapon_skins_blanked_for_console = 3;
+	c.skin_rpc_withheld = 2;
 	c.skin_items_unequipped = 4;
 	c.unequipped_skin_classes.Add("PrimalItemSkin_DapperShirt_C", 2);
-	const std::string req = FormatSummary(c, 30);
-	CHECK(req.find("item requests: 3 (equipped 2), items built inside requests: 40 (skinned 5), outside requests: 7 (skinned 1), blanked for consoles: 4 (mod ids 0, held weapons 0), skin items unequipped for consoles: 4 PrimalItemSkin_DapperShirt_C x2") != std::string::npos);
-	CHECK(req.find("request viewers: XboxSeriesS?(4) equipped skinned x2") != std::string::npos);
-	CHECK(req.find("equipped item classes: PrimalItemArmor_X_C (skinned) x2") != std::string::npos);
-	CHECK(req.find("item/skin RPCs to consoles: ClientAddActorItem on ShooterPC_C x3") != std::string::npos);
+	c.items_filtered = 4;
+	c.skin_applies_blocked = 2;
+	c.item_skin_applies_blocked = 1;
+	c.blocked_skin_classes.Add("StructureSkinCustomBP_C", 2);
+	c.items_stripped_on_entry = 5;
+	c.items_stripped_on_load = 6;
+	c.item_mod_ids_cleared_on_load = 7;
+	const std::string text = FormatStatus(c, 30);
+	CHECK(text.find("last 30 s") != std::string::npos);
+	CHECK(text.find("blanked for blocked viewers: structures 12, items 4 (mod ids 1), held weapons 3, skin change messages withheld 2, worn skin items unequipped 4 PrimalItemSkin_DapperShirt_C x2") != std::string::npos);
+	CHECK(text.find("FilterItems: 4 (custom data cleared 0)") != std::string::npos);
+	CHECK(text.find("BlockSkinApply: structures 2, items 1 StructureSkinCustomBP_C x2") != std::string::npos);
+	CHECK(text.find("item strips: on entry 5, on load 6 (mod ids cleared 7)") != std::string::npos);
 	c.Clear();
-	CHECK(c.items_to_client == 0 && c.skin_classes.Distinct() == 0);
+	CHECK(c.structure_skins_blanked_for_console == 0 && c.blocked_skin_classes.Distinct() == 0);
 
 	ScanResult r;
 	CHECK(r.Percent() == 0.0);
@@ -532,9 +510,8 @@ static void TestFallback()
 	CHECK(f.block_structure_skins_for_consoles && f.block_item_skins_for_consoles && f.read_connection_platform);
 	CHECK(!f.enable_strip && !f.strip_on_map_load && !f.strip_items_on_load && !f.strip_items_on_entry);
 	CHECK(!f.enable_player_hide_commands && !f.enable_player_strip && !f.preferences_in_database);
-	CHECK(!f.probe_structure_channels && !f.probe_item_requests && !f.probe_client_rpcs && f.defer_structure_skins_seconds == 0);
+	CHECK(f.pc_structure_skins_delay_seconds == 0);
 	CHECK(f.unequip_skin_items_for_consoles && f.treat_as_console_players.empty());
-	CHECK(!f.probe_items && !f.probe_players && !f.probe_structure_messages && !f.probe_item_entry && !f.probe_unlocked_cosmetics);
 }
 
 static void CheckShipped(const Settings& s)
@@ -542,16 +519,12 @@ static void CheckShipped(const Settings& s)
 	CHECK(!s.enable_player_hide_commands && !s.enable_player_strip);   // player commands ship switched off
 	CHECK(!s.preferences_in_database && s.db.user.empty() && s.db.password.empty());   // no credentials in the shipped config
 	CHECK(s.player_strip_cooldown_minutes == 30);
-	CHECK(!s.probe_items);                  // probes ship off
-	CHECK(!s.probe_players);
-	CHECK(!s.probe_structure_messages);
-	CHECK(!s.probe_structure_channels && !s.probe_item_entry && !s.probe_item_requests && !s.probe_client_rpcs);
 	CHECK(s.block_structure_skins_for_consoles);   // console blocking ships on: it is what the plugin is for
 	CHECK(s.block_item_skins_for_consoles);
 	CHECK(s.unequip_skin_items_for_consoles);
 	CHECK(s.treat_as_console_players.empty());
 	CHECK(s.read_connection_platform);
-	CHECK(!s.log_probe_summary);
+	CHECK(s.pc_structure_skins_delay_seconds == 0 && s.pc_structure_skins_per_second == 50);   // PC skin delay ships off
 	CHECK(s.summary_interval_seconds == 30);
 	CHECK(s.max_detail_lines_per_summary == 50);
 	CHECK(s.scan_actors_per_tick == 20000);
@@ -592,10 +565,15 @@ int main(int argc, char** argv)
 		}
 		try
 		{
-			const Settings s = ParseSettings(nlohmann::json::parse(file, nullptr, true, true));
+			const nlohmann::json root = nlohmann::json::parse(file, nullptr, true, true);
+			const Settings s = ParseSettings(root);
 			++g_checks;
 			if (argc >= 3 && std::string(argv[2]) == "--shipped")
+			{
 				CheckShipped(s);
+				CHECK(RenamedKeysInUse(root).empty());   // shipped configs use the 0.7 names
+				CHECK(RetiredKeysInUse(root).empty());   // and none of the removed probe switches
+			}
 		}
 		catch (const std::exception& e)
 		{
