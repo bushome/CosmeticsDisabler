@@ -1015,6 +1015,10 @@ namespace
 		{
 			LoadPreferences();
 			EnsureChannelHook();
+			Log::GetLog()->info("Config reloaded: BlockSkinsForPlatforms={}, BlockSkinsForUnknownPlatforms={}, ReadConnectionPlatform={}, "
+				"PCStructureSkinsDelay_Seconds={}, PCStructureSkinsPerSecond={}", nlohmann::json(g_settings.block_skins_for_platforms).dump(),
+				g_settings.block_skins_for_unknown_platforms, g_settings.read_connection_platform,
+				g_settings.pc_structure_skins_delay_seconds, g_settings.pc_structure_skins_per_second);
 			return "CosmeticsDisabler: config reloaded (hook toggles apply immediately)";
 		}
 		Log::GetLog()->error("Config reload failed: {}", error);
@@ -1646,7 +1650,7 @@ namespace
 		long long flush_us = 0;        // time spent flushing for this connection
 		long long max_tick_us = 0;     // longest single tick of flushing
 		long long start_clock = 0;     // g_clock when releasing started (0 = not started)
-		bool reported = false;         // "queue drained" logged
+		bool initial_fill_reported = false;
 		std::vector<unsigned int> queue;
 		size_t next = 0;
 		std::unordered_set<unsigned int> queued;
@@ -1952,10 +1956,7 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 							defer = true;
 							++st.deferred;
 							if (st.queued.insert(sid).second)
-							{
 								st.queue.push_back(sid);
-								st.reported = false;
-							}
 						}
 					}
 					if ((g_settings.block_structure_skins_for_consoles && is_console) || defer)
@@ -2092,9 +2093,10 @@ namespace
 					st.next = 0;
 				}
 			}
-			if (st.start_clock != 0 && st.queue.empty() && !st.reported)
+			// Later arrivals still drain through this queue. Report the first drain once per tracked connection.
+			if (st.start_clock != 0 && st.queue.empty() && !st.initial_fill_reported)
 			{
-				st.reported = true;
+				st.initial_fill_reported = true;
 				Log::GetLog()->info("PC skin delay: done for a PC connection: {} released over {} s, {} plain sends, flush time {} us total, {} us longest tick",
 					st.released, g_clock - st.start_clock, st.deferred, st.flush_us, st.max_tick_us);
 			}

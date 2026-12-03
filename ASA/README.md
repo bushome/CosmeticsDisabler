@@ -26,9 +26,10 @@ connected) before a live map.
 
 - At startup: one `Hook (...)` line per hook with `ok` or `FAILED`, then `CosmeticsDisabler 0.7.0 loaded: ...` with the
   main switches.
-- One line per event, for example `blocked skin apply`, `item skin removed on load`, `held weapon: ... blanked`,
-  `skin multicast ... withheld`, `PC skin delay: done ...`. At most `MaxDetailLinesPerSummary` of these lines are written
+- One line per event, for example `blocked skin apply`, `item skin removed on load`, `held weapon: ... blanked`, or
+  `skin multicast ... withheld`. At most `MaxDetailLinesPerSummary` of these lines are written
   per `SummaryInterval_Seconds`; the counters keep counting past that.
+- `PC skin delay: done ...` reports the initial fill once per tracked connection.
 - `CosmeticsDisabler.Status` writes the counters of the current window: what was blanked for blocked viewers
   (structures, items, mod ids, held weapons, skin change messages withheld, worn skin items unequipped), `FilterItems`,
   `BlockSkinApply`, the item strips, plus the number of known connections, `/hideskins` players and the PC skin delay
@@ -72,7 +73,7 @@ Things to know:
 | `CosmeticsDisabler.Restore [file]` | puts the skins from a backup file back (any `strip-*.jsonl`, including player and tribe strips); without a file it lists backups. Needs `EnableStrip: true`. Structures that have a skin again, or no longer exist, are skipped |
 | `CosmeticsDisabler.StripTribe <tribe id> [confirm]` | without `confirm`: **report** of how many of that tribe's structures on this map have a skin (changes nothing). With `confirm` (within 10 minutes of a report that found skins; needs `EnableStrip`): removes every skin from that tribe's structures, the structures stay. Backup `backups/strip-tribe<id>-<time>.jsonl`, undo with `Restore`. No cooldown. From the console the result is also sent to the admin in chat; from RCON it goes to the log |
 | `CosmeticsDisabler.Status` | writes the current counters to the log and replies with a one-line summary |
-| `CosmeticsDisabler.Reload` | re-reads `config.json` |
+| `CosmeticsDisabler.Reload` | re-reads `config.json` and logs the applied platform and PC skin delay settings on success |
 
 A command refused because `EnableStrip` is false says so in the reply and writes a warning to the plugin log.
 
