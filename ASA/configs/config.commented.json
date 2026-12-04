@@ -24,7 +24,7 @@
   "AllowSkinClasses": [],
 
   // On by default. Before StripItemsOnEntry or StripSavedItems removes an item skin, one line is written to
-  // ArkApi/Plugins/CosmeticsDisabler/backups/items-<time>.jsonl: item id, item class, skin class and path, mod id, variant,
+  // ArkApi/Plugins/CosmeticsDisabler/backups/items-<time>-entry.jsonl or items-<time>-load.jsonl: item id, item class, skin class and path, mod id, variant,
   // and for saved items the owner class and team. If the file cannot be written, nothing is removed. Players can
   // re-apply an unlocked skin themselves once BlockSkinApply is off; this file is the record of what was removed.
   "BackupStrippedItems": true,

@@ -60,8 +60,12 @@ Things to know:
   `StripSavedItems` skips them. In tests with `StripItemsOnEntry` on, patrol Thralls spawned with their normal gear.
 - Items that already carry a skin when you turn the strips on stay skinned until they are reloaded from the save or
   moved (a logout and login does not reload them). A server restart strips them.
-- Every strip writes `backups/items-<time>.jsonl` first (one line per removed skin: item ids, item class, skin class and
-  full class path, mod id, variant, owner class and team). There is no item restore command yet; the file is the record.
+- With backups enabled, item records go to `backups/items-<time>-entry.jsonl` or `backups/items-<time>-load.jsonl`. Saved-item
+  strips wait for the file worker and recheck the item on the server thread. If the queue fills, affected items keep their skins
+  and the server logs the count. On-entry strips write and flush during construction because the game chooses the item template
+  in that call. The files record item IDs, item and skin classes, full skin class path, mod ID, variant, owner class and team.
+  Item recovery is manual. Backup files capture the pre-change state of queued candidates. The game thread skips any target
+  whose identity, owner or skin changed while the write was pending.
 
 ## Commands (console as admin, and RCON)
 
@@ -69,7 +73,7 @@ Things to know:
 |---|---|
 | `CosmeticsDisabler.Scan` | counts structures with an official or custom skin (class names, skin ids); done a slice per second, the result goes to the log |
 | `CosmeticsDisabler.Strip` | **dry run**: reports what would be stripped, changes nothing |
-| `CosmeticsDisabler.Strip confirm` | strips structure skins. Needs `EnableStrip: true` and a finished dry run since the server started. Each change is first written to `ArkApi/Plugins/CosmeticsDisabler/backups/strip-<time>.jsonl`. The structures themselves stay |
+| `CosmeticsDisabler.Strip confirm` | strips structure skins. Needs `EnableStrip: true` and a finished dry run since the server started. Each batch is written by the file worker before the game thread applies it. Backups are in `ArkApi/Plugins/CosmeticsDisabler/backups/strip-<time>.jsonl`. The structures themselves stay |
 | `CosmeticsDisabler.Restore [file]` | puts the skins from a backup file back (any `strip-*.jsonl`, including player and tribe strips); without a file it lists backups. Needs `EnableStrip: true`. Structures that have a skin again, or no longer exist, are skipped |
 | `CosmeticsDisabler.StripTribe <tribe id> [confirm]` | without `confirm`: **report** of how many of that tribe's structures on this map have a skin (changes nothing). With `confirm` (within 10 minutes of a report that found skins; needs `EnableStrip`): removes every skin from that tribe's structures, the structures stay. Backup `backups/strip-tribe<id>-<time>.jsonl`, undo with `Restore`. No cooldown. From the console the result is also sent to the admin in chat; from RCON it goes to the log |
 | `CosmeticsDisabler.Status` | writes the current counters to the log and replies with a one-line summary |
@@ -87,7 +91,7 @@ A command refused because `EnableStrip` is false says so in the reply and writes
 | `BlockSkinsForUnknownPlatforms` | `true` | what happens to a platform value that is not 1, 3, 4 or 5 and is not listed above (2, 6, unset, a new one, or unreadable): `true` = no skins, `false` = skins shown |
 | `UnequipSkinItemsForConsoles` | `true` | skin items worn on a character (outfit pieces from the cosmetics tab, e.g. the Dapper set) are left out of the equipped list while a console viewer's request is built, then put back at once; PC viewers untouched; same `ServerRequestItems` hook; needs `ReadConnectionPlatform` |
 | `PCStructureSkinsDelay_Seconds` | `0` | PC skin delay, 0 = off (0 - 600). Shortens logins at heavily skinned bases: PC players see skinned structures plain for this many seconds after the first skinned structure reaches them, then the skins fill in gradually; structures coming into range later fill in the same way; consoles unaffected. Set it a little above your usual login time. Called `DeferStructureSkins_Seconds` before 0.7 (the old name still works) |
-| `PCStructureSkinsPerSecond` | `50` | structure skins filled in per second per PC player once the delay has passed (1 - 5000). Called `ReleaseStructureSkinsPerSecond` before 0.7 (the old name still works) |
+| `PCStructureSkinsPerSecond` | `50` | structure skins filled in per second per PC player once the delay has passed (1 - 5000). Tracks up to 128 connections and 8,192 unique structures per connection. Overflow uses normal replication. Called `ReleaseStructureSkinsPerSecond` before 0.7 (the old name still works) |
 | `TreatAsConsolePlayers` | `[]` | testing only: EOS IDs whose connection is handled as a console whatever platform it reports, so the console path can be tested from a PC; leave empty on live |
 | `ReadConnectionPlatform` | `true` | read `UNetConnection::ConnectionPlatform` for each viewer's connection; the platform blocking needs it. Turn off only if it ever misbehaves (every connection then counts as unknown) |
 | `SummaryInterval_Seconds` | `30` | seconds between resets of the `Status` counters and of the per-event log limit (5 - 3600) |
@@ -99,7 +103,7 @@ A command refused because `EnableStrip` is false says so in the reply and writes
 | `StripPerTick` | `50` | structures changed per second (1 - 1000) |
 | `FilterItems` | `false` | blank item skins in the item data sent to clients; the item on the server keeps its skin |
 | `FilterItemCustomData` | `false` | **experimental**: also clear the custom item data on the client copy of filtered items |
-| `BackupStrippedItems` | `true` | record every removed item skin in `backups/items-<time>.jsonl` before removing it; if the file cannot be written nothing is removed |
+| `BackupStrippedItems` | `true` | back up eligible item skins in `backups/items-<time>-entry.jsonl` or `backups/items-<time>-load.jsonl` before removing them |
 | `StripSavedItems` | `false` | remove the skin (the game's own removal call) from player- and tribe-owned items (team 50000 and up; NPC gear is skipped) as they are rebuilt from the save at map load; the item stays and a weapon returns to its normal model; changes saved data, test first |
 | `StripItemsOnEntry` | `false` | blank the skin in item data before the game builds an item from saved or transferred data (plugin restores, inventory moves, drops); items already in the world are unchanged until moved |
 | `BlockSkinApply` | `false` | refuse new structure skins and new item skins (applied from the cosmetics tab) that `StripMode` would strip; removing a skin is always allowed |
@@ -140,8 +144,8 @@ chat commands; the player's EOS ID and tribe come from the game.
 
 **`/hideskins` and `/showskins`** (`EnablePlayerHideCommands`). The player opts in or out of being handled like a console
 player, for people who crash or lag with skins on PC. The choice is stored by EOS ID and takes effect at the next login:
-the platform of a connection is read once per connection, and entries of connections that are gone are dropped every few
-seconds so a returning player is read again. It does nothing while both `BlockItemSkinsForConsoles` and
+connection details are cached with their engine object identity. A reused address is read again. It does nothing while both
+`BlockItemSkinsForConsoles` and
 `BlockStructureSkinsForConsoles` are off, and the command says so.
 
 - `PlayerPreferenceStorage: "File"` keeps the list in `ArkApi/Plugins/CosmeticsDisabler/hidden_skins_players.json`

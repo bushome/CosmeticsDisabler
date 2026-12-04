@@ -33,7 +33,7 @@
 //                                       obelisk, drop); weapon skins swap the weapon class, so it must be early
 //   StripSavedItems                     remove skins from items loaded from the save, only when the owner's team
 //                                       is a player or tribe (>= 50000), so NPC gear (Thralls, pirates) is left alone
-//   BackupStrippedItems                 every item strip is written to backups/items-<time>.jsonl first
+//   BackupStrippedItems                 write item recovery records before removing a skin
 //
 // Stripping removes the skin with SetStructureSkin(null, 0, 0), the same call another operator ran on
 // 1,766 structures at 50 per second. The structure itself is untouched.
@@ -41,16 +41,22 @@
 #include "API/ARK/Ark.h"
 
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <climits>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <array>
 #include <atomic>
 #include <string>
 #include <cctype>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "CosmeticsLogic.h"
@@ -107,15 +113,57 @@ namespace
 	ItemRequest g_request;
 
 	// Per-connection platform and override, read once per connection (pruned when the connection is gone).
+	// Direct-mapped caches are bounded and have no allocation on misses.
+	template <typename Value, size_t Size>
+	class ReplicationCache
+	{
+	public:
+		Value* Find(uintptr_t key)
+		{
+			auto& slot = SlotFor(key);
+			return slot.key == key && key ? &slot.value : nullptr;
+		}
+
+		void Store(uintptr_t key, Value value)
+		{
+			SlotFor(key) = {key, std::move(value)};
+		}
+
+		void Clear() { slots_.fill({}); }
+
+		template <typename IsLive>
+		size_t Count(IsLive is_live)
+		{
+			return std::count_if(slots_.begin(), slots_.end(),
+				[&](auto& slot) { return slot.key && is_live(slot.value); });
+		}
+
+	private:
+		struct Slot { uintptr_t key = 0; Value value{}; };
+		static_assert(Size && (Size & (Size - 1)) == 0);
+
+		Slot& SlotFor(uintptr_t key)
+		{
+			key ^= key >> 7;
+			key ^= key >> 17;
+			return slots_[key & (Size - 1)];
+		}
+
+		std::array<Slot, Size> slots_{};
+	};
+
 	struct ConnectionInfo
 	{
+		TWeakObjectPtr<UNetConnection> connection;
 		int platform = -1;
 		bool test_console = false;   // listed in TreatAsConsolePlayers, or opted in with /hideskins
 		bool opted_in = false;       // the reason is /hideskins (for the log label)
 	};
-	std::unordered_map<UNetConnection*, ConnectionInfo> g_connection_info;
+	ReplicationCache<ConnectionInfo, 512> g_connection_info;
 
-	std::thread::id g_game_thread;
+	std::atomic<DWORD> g_game_thread{0};
+
+	bool OnGameThread() { return g_game_thread.load() == GetCurrentThreadId(); }
 
 	// ---- Run state (one structure run at a time) ----
 	enum class Run { Idle, Scan, StripDry, StripApply, Restore };
@@ -124,14 +172,36 @@ namespace
 	int g_scan_actor = 0;
 	ScanResult g_scan_result;
 	bool g_dry_run_done = false;          // a dry run finished this session (required before "confirm")
-	std::ofstream g_item_backup;          // items-<time>.jsonl, opened on the first item skin removal of this run
+	std::ofstream g_item_backup;          // item entry journal, opened when the first item needs one
 	std::string g_item_backup_name;
-	bool g_item_backup_dirty = false;     // lines written since the last flush
-	bool g_item_backup_failed = false;    // could not open or write: item skins are not removed (logged once)
-	long long g_item_backup_lines = 0;
-	std::ofstream g_backup;               // open while StripApply runs
+		bool g_item_backup_failed = false;    // could not open or write: item skins are not removed (logged once)
 	std::string g_backup_name;
-	bool g_backup_used = false;           // at least one line written to the open backup file
+	bool g_backup_used = false;           // at least one batch was written
+	uint64_t g_strip_run = 0;
+	bool g_structure_backup_pending = false;
+
+	struct PendingStructureStrip
+	{
+		TWeakObjectPtr<APrimalStructure> target;
+		TWeakObjectPtr<UClass> skin;
+		int team;
+		BackupEntry record;
+	};
+	std::vector<PendingStructureStrip> g_structure_batch;
+
+	struct PendingItemStrip
+	{
+		TWeakObjectPtr<UPrimalItem> target;
+		TWeakObjectPtr<UClass> skin;
+		ItemBackupEntry record;
+	};
+	constexpr size_t kSavedItemBatchLimit = 1024;
+	constexpr size_t kSavedItemQueueLimit = 16384;
+	std::deque<PendingItemStrip> g_saved_item_batch;
+	std::string g_saved_item_backup_name;
+	size_t g_saved_items_skipped = 0;
+	bool g_saved_item_backup_pending = false;
+	CosmeticsDb::GameQueue g_backup_results;
 	bool g_internal_skin_call = false;    // the plugin itself is calling SetStructureSkin (the guard lets it through)
 	std::unordered_map<uintptr_t, long long> g_last_apply_notice;   // player controller -> clock + 1 of the last notice
 	long long g_next_auto_strip = -1;     // clock value of the next automatic strip (-1 = not scheduled yet)
@@ -142,7 +212,6 @@ namespace
 	std::string g_scope_requester;                      // EOS ID of the player who started the scoped run
 	std::unordered_map<int, long long> g_player_report_time;   // team -> epoch seconds of its last report
 	std::unordered_map<int, long long> g_player_strip_time;    // team -> epoch seconds of its last confirmed strip
-	long long g_prune_clock = 0;
 	bool g_scope_admin = false;                         // the scoped run was started by StripTribe (admin), not a player
 	std::unordered_map<int, long long> g_admin_report_time;    // team -> epoch seconds of its last StripTribe report
 	std::string g_command_caller;                       // EOS ID of the admin running a console command ("" = RCON)
@@ -238,10 +307,12 @@ namespace
 	{
 		TSubclassOf<APrimalStructure> skin;
 		skin.uClass = cls;
-		g_internal_skin_call = true;
-		const bool result = NativeCall<bool, TSubclassOf<APrimalStructure>&, __int64, int>(s, kSetSkinSymbol, skin, id, variant);
-		g_internal_skin_call = false;
-		return result;
+		struct RestoreInternal
+		{
+			bool previous = std::exchange(g_internal_skin_call, true);
+			~RestoreInternal() { g_internal_skin_call = previous; }
+		} restore_internal;
+		return NativeCall<bool, TSubclassOf<APrimalStructure>&, __int64, int>(s, kSetSkinSymbol, skin, id, variant);
 	}
 
 	std::string BackupDir()
@@ -476,7 +547,7 @@ namespace
 			g_config_error.clear();
 			g_budget.Reset(g_settings.max_detail_lines_per_summary);
 			g_item_backup_failed = false;   // a reload tries the item backup file again
-			g_connection_info.clear();      // TreatAsConsolePlayers may have changed
+			g_connection_info.Clear();      // TreatAsConsolePlayers may have changed
 			return true;
 		}
 		catch (const std::exception& e)
@@ -499,20 +570,95 @@ namespace
 	// Scan / Strip (structures in the loaded world, a slice per timer tick)
 	// ------------------------------------------------------------------------------------------
 
-	bool OpenBackupFile()
+	class BackupWriter
 	{
-		std::error_code ec;
-		std::filesystem::create_directories(BackupDir(), ec);
+	public:
+		using Job = std::function<void()>;
+
+		void Submit(Job job)
+		{
+			{
+				std::lock_guard lock(mutex_);
+				if (!worker_.joinable())
+					worker_ = std::jthread([this](std::stop_token stop) { Run(stop); });
+				jobs_.push_back(std::move(job));
+			}
+			wake_.notify_one();
+		}
+
+		bool TakeFailure() { return failed_.exchange(false); }
+
+		void Finish()
+		{
+			if (worker_.joinable())
+			{
+				worker_.request_stop();
+				worker_.join();
+			}
+		}
+
+	private:
+		void Run(std::stop_token stop)
+		{
+			for (;;)
+			{
+				Job job;
+				{
+					std::unique_lock lock(mutex_);
+					if (!wake_.wait(lock, stop, [this] { return !jobs_.empty(); }))
+						return;
+					job = std::move(jobs_.front());
+					jobs_.pop_front();
+				}
+				try { job(); }
+				catch (...) { failed_.store(true); }
+			}
+		}
+
+		std::mutex mutex_;
+		std::atomic<bool> failed_{false};
+		std::condition_variable_any wake_;
+		std::deque<Job> jobs_;
+		std::jthread worker_;
+	};
+	BackupWriter g_backup_writer;
+
+	// Only acknowledged writes may mutate game state. The worker receives copied backup
+	// records and the completion is applied on the next game-thread timer.
+	template <typename Entry, typename Serialize, typename Complete>
+	void SubmitBackup(std::string path, std::vector<Entry> entries, Serialize serialize, Complete complete)
+	{
+		g_backup_writer.Submit([path = std::move(path), entries = std::move(entries), serialize, complete = std::move(complete)]() mutable
+		{
+			std::string error;
+			try
+			{
+				std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+				std::ofstream file(path, std::ios::app | std::ios::binary);
+				for (const auto& entry : entries)
+					file << serialize(entry) << '\n';
+				file.close();
+				if (!file)
+					error = "cannot write " + path;
+			}
+			catch (const std::exception& e)
+			{
+				error = e.what();
+			}
+			g_backup_results.Post([complete = std::move(complete), error = std::move(error)]() mutable { complete(error); });
+		});
+	}
+
+	void NameStructureBackup()
+	{
 		g_backup_name = g_scope_team != 0 ? TribeBackupName(g_scope_team, NowSeconds())
 			: "strip-" + std::to_string(NowSeconds()) + ".jsonl";
 		g_backup_used = false;
-		g_backup.open(BackupDir() + "/" + g_backup_name, std::ios::out | std::ios::app);
-		return g_backup.is_open();
 	}
 
-	// Writes the record of an item skin about to be removed. Returns false when it could not be written; the
-	// caller then leaves the skin alone. Flushed by the timer, so a crash loses at most the last second.
-	bool WriteItemBackup(const ItemBackupEntry& entry)
+	// The net-info hook must decide before native construction chooses the item's template.
+	// Leave the item untouched if its backup cannot be written and flushed during this call.
+	bool WriteEntryBackup(const ItemBackupEntry& entry)
 	{
 		if (!g_settings.backup_stripped_items)
 			return true;
@@ -522,57 +668,18 @@ namespace
 		{
 			std::error_code ec;
 			std::filesystem::create_directories(BackupDir(), ec);
-			g_item_backup_name = "items-" + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(
-				std::chrono::system_clock::now().time_since_epoch()).count()) + ".jsonl";
-			g_item_backup.open(BackupDir() + "/" + g_item_backup_name, std::ios::out | std::ios::app);
-			if (!g_item_backup.is_open())
-			{
-				g_item_backup_failed = true;
-				Log::GetLog()->error("Item backup: cannot create {}/{}; item skins are no longer removed until the plugin is reloaded", BackupDir(),
-					g_item_backup_name);
-				return false;
-			}
-			Log::GetLog()->info("Item backup: {}/{}", BackupDir(), g_item_backup_name);
+			g_item_backup_name = "items-" + std::to_string(NowSeconds()) + "-entry.jsonl";
+			g_item_backup.clear();
+			g_item_backup.open(BackupDir() + "/" + g_item_backup_name, std::ios::app);
 		}
 		g_item_backup << ItemBackupLine(entry) << '\n';
-		if (!g_item_backup.good())
-		{
-			g_item_backup_failed = true;
-			Log::GetLog()->error("Item backup: write failed; item skins are no longer removed until the plugin is reloaded");
-			return false;
-		}
-		g_item_backup_dirty = true;
-		++g_item_backup_lines;
-		return true;
-	}
-
-	void FlushItemBackup()
-	{
-		if (g_item_backup.is_open() && g_item_backup_dirty)
-		{
-			g_item_backup.flush();
-			g_item_backup_dirty = false;
-		}
-	}
-
-	void CloseItemBackup()
-	{
-		if (g_item_backup.is_open())
-			g_item_backup.close();
-		g_item_backup_dirty = false;
-	}
-
-	// Closes the backup file; an empty one (nothing was stripped) is removed again.
-	void CloseBackupFile()
-	{
-		if (!g_backup.is_open())
-			return;
-		g_backup.close();
-		if (!g_backup_used)
-		{
-			std::error_code ec;
-			std::filesystem::remove(BackupDir() + "/" + g_backup_name, ec);
-		}
+		g_item_backup.flush();
+		if (g_item_backup)
+			return true;
+		g_item_backup.close();
+		g_item_backup_failed = true;
+		Log::GetLog()->error("Item entry backup failed; entry skins will stay in place until plugin config is reloaded");
+		return false;
 	}
 
 	// Tells a player (found by EOS ID) something; false when they are no longer online.
@@ -668,7 +775,6 @@ namespace
 
 	void FinishRun(const char* what)
 	{
-		CloseBackupFile();
 		Log::GetLog()->info("{} finished (scope: {})\n{}", what, g_scope_team == 0 ? std::string("whole map") : "team " + std::to_string(g_scope_team),
 			FormatScan(g_scan_result));
 		if (g_run == Run::StripDry && g_scope_team == 0)
@@ -682,7 +788,9 @@ namespace
 
 	void AbortRun(const std::string& why)
 	{
-		CloseBackupFile();
+		++g_strip_run;
+		g_structure_batch.clear();
+		g_structure_backup_pending = false;
 		Log::GetLog()->error("Run stopped: {}", why);
 		if (g_scope_team != 0)
 			FinishScopedRun(true, why);
@@ -751,33 +859,70 @@ namespace
 		entry.skin_class_path = ClassPath(skin.cls);
 		entry.skin_id = skin.id;
 		entry.variant = skin.variant;
-		if (!g_backup.is_open() && !OpenBackupFile())
-		{
-			AbortRun("could not create the backup file, nothing was changed");
-			return true;
-		}
-		g_backup << BackupLine(entry) << '\n';
-		g_backup.flush();
-		g_backup_used = true;
-		if (!g_backup.good())
-		{
-			AbortRun("could not write the backup file, nothing further was changed");
-			return true;
-		}
-
-		CallSetSkin(structure, nullptr, 0, 0);
-
-		const bool gone = ReplicatedSkinClass(structure) == nullptr && LocalSkinClass(structure) == nullptr
-			&& structure->MyCustomCosmeticStructureSkinIDField() == 0;
-		if (gone)
-			++g_scan_result.stripped;
-		else
-			++g_scan_result.strip_failed;
+		g_structure_batch.push_back({GetWeakReference(structure), GetWeakReference(skin.cls),
+			structure->TargetingTeamField(), std::move(entry)});
 		return true;
+	}
+
+	void SubmitStructureBackup()
+	{
+		if (g_structure_batch.empty() || g_structure_backup_pending)
+			return;
+		std::vector<BackupEntry> records;
+		records.reserve(g_structure_batch.size());
+		for (const auto& strip : g_structure_batch)
+			records.push_back(strip.record);
+
+		g_structure_backup_pending = true;
+		const auto run = g_strip_run;
+		auto batch = std::exchange(g_structure_batch, {});
+		SubmitBackup(BackupDir() + "/" + g_backup_name, std::move(records), BackupLine,
+			[run, batch = std::move(batch)](const std::string& error) mutable
+			{
+				if (run != g_strip_run || g_run != Run::StripApply)
+					return;
+				g_structure_backup_pending = false;
+				if (!error.empty())
+				{
+					AbortRun(error + "; this batch changed no structures");
+					return;
+				}
+				g_backup_used = true;
+				UWorld* world = AsaApi::GetApiUtils().GetWorld();
+				for (auto& strip : batch)
+				{
+					auto* target = strip.target.Get();
+					if (!world || !target || target->GetWorld() != world || target->TargetingTeamField() != strip.team ||
+					    target->StructureIDField() != strip.record.structure_id)
+					{
+						++g_scan_result.strip_failed;
+						continue;
+					}
+					const auto current = ReadSkin(target);
+					const bool eligible = current.kind != SkinKind::None &&
+						(g_scope_team != 0 ? !IsAllowed(g_settings, current.class_name)
+							: ShouldStrip(g_settings, current.kind, current.class_name));
+					if (!eligible || current.cls != strip.skin.Get() || current.class_name != strip.record.skin_class_name ||
+					    current.id != strip.record.skin_id || current.variant != strip.record.variant)
+					{
+						++g_scan_result.strip_failed;
+						continue;
+					}
+					CallSetSkin(target, nullptr, 0, 0);
+					target = strip.target.Get();
+					if (target && !ReplicatedSkinClass(target) && !LocalSkinClass(target) &&
+					    target->MyCustomCosmeticStructureSkinIDField() == 0)
+						++g_scan_result.stripped;
+					else
+						++g_scan_result.strip_failed;
+				}
+			});
 	}
 
 	void StepRun()
 	{
+		if (g_structure_backup_pending)
+			return;
 		UWorld* world = AsaApi::GetApiUtils().GetWorld();
 		if (world == nullptr)
 		{
@@ -794,7 +939,8 @@ namespace
 		{
 			if (g_scan_level >= static_cast<size_t>(levels.Num()))
 			{
-				FinishRun(g_run == Run::Scan ? "Scan" : g_run == Run::StripDry ? "Strip dry run" : "Strip");
+				if (g_structure_batch.empty())
+					FinishRun(g_run == Run::Scan ? "Scan" : g_run == Run::StripDry ? "Strip dry run" : "Strip");
 				return;
 			}
 
@@ -940,30 +1086,40 @@ namespace
 
 	void PcSkinDelayTick();
 	size_t PcSkinDelayTracked();
-	void PruneConnectionInfo();   // defined with the player commands below
+	void SubmitSavedItemBackup();
 
 	void OnTimer()
 	{
 		++g_clock;
-		g_game_thread = std::this_thread::get_id();
 		PcSkinDelayTick();
 		DbTick();
 		if (!g_config_error.empty() && g_clock % 60 == 0)
 			Log::GetLog()->error("CONFIG NOT LOADED ({}); still on fallback settings (console blocking on). Fix config.json and run {}",
 				g_config_error, kReloadCommand);
-		if (g_clock - g_prune_clock >= 5)
-		{
-			g_prune_clock = g_clock;
-			PruneConnectionInfo();
-		}
-		FlushItemBackup();
 		MaybeAutoStrip();
 		try
 		{
+			g_backup_results.Drain();
+			if (g_backup_writer.TakeFailure())
+			{
+				g_saved_item_backup_pending = false;
+				g_item_backup_failed = true;
+				g_saved_item_batch.clear();
+				Log::GetLog()->error("Backup worker could not return a result. Unconfirmed strips were skipped");
+				if (g_run == Run::StripApply)
+					AbortRun("backup worker failed");
+			}
+			if (g_saved_items_skipped)
+				Log::GetLog()->warn("Saved-item backup queue was full. {} eligible items kept their skins",
+					std::exchange(g_saved_items_skipped, 0));
+			SubmitSavedItemBackup();
 			if (g_run == Run::Restore)
 				StepRestore();
 			else if (g_run != Run::Idle)
+			{
 				StepRun();
+				SubmitStructureBackup();
+			}
 		}
 		catch (const std::exception& e)
 		{
@@ -1004,6 +1160,12 @@ namespace
 		g_scan_result = ScanResult{};
 		g_scan_level = 0;
 		g_scan_actor = 0;
+		if (mode == Run::StripApply)
+		{
+			++g_strip_run;
+			NameStructureBackup();
+			g_structure_batch.reserve(static_cast<size_t>(g_settings.strip_per_tick));
+		}
 		g_run = mode;
 		return "";
 	}
@@ -1055,9 +1217,6 @@ namespace
 		}
 		if (!g_dry_run_done)
 			return std::string("CosmeticsDisabler: strip refused, run a dry run first (") + kStripCommand + ") and check the log";
-
-		if (!OpenBackupFile())
-			return "CosmeticsDisabler: strip refused, cannot create the backup file in " + BackupDir();
 
 		StartRun(Run::StripApply);
 		return "CosmeticsDisabler: strip started (backup " + g_backup_name + "); result goes to the log";
@@ -1150,13 +1309,6 @@ namespace
 		g_scope_team = team;
 		g_scope_requester = g_command_caller;
 		g_scope_admin = true;
-		if (!OpenBackupFile())
-		{
-			g_scope_team = 0;
-			g_scope_requester.clear();
-			g_scope_admin = false;
-			return "CosmeticsDisabler: strip refused, cannot create the backup file in " + BackupDir();
-		}
 		StartRun(Run::StripApply);
 		Log::GetLog()->info("StripTribe confirmed for tribe {} by {} (backup {})", team, g_command_caller.empty() ? std::string("RCON") : g_command_caller,
 			g_backup_name);
@@ -1166,7 +1318,7 @@ namespace
 	std::string RunStatus(const std::string&)
 	{
 		Log::GetLog()->info("{}", FormatStatus(g_counters, static_cast<int>(g_clock - g_window_start)));
-		Log::GetLog()->info("  connections known {}, /hideskins players {}, PC skin delay {} ({} PC connections tracked){}", g_connection_info.size(),
+		Log::GetLog()->info("  connections known {}, /hideskins players {}, PC skin delay {} ({} PC connections tracked){}", g_connection_info.Count([](auto& info) { return info.connection.Get() != nullptr; }),
 			g_optin.Size(), g_settings.pc_structure_skins_delay_seconds > 0 ? std::to_string(g_settings.pc_structure_skins_delay_seconds) + " s" : "off",
 			PcSkinDelayTracked(), g_config_error.empty() ? "" : ", CONFIG NOT LOADED: " + g_config_error);
 		return "CosmeticsDisabler: blanked for blocked viewers in the last " + std::to_string(g_clock - g_window_start) + " s: structures "
@@ -1298,35 +1450,9 @@ namespace
 
 		g_scope_team = team;
 		g_scope_requester = eos_id;
-		if (!OpenBackupFile())
-		{
-			g_scope_team = 0;
-			g_scope_requester.clear();
-			return Tell(pc, "Could not create the backup file. Tell an admin.");
-		}
 		StartRun(Run::StripApply);
 		Log::GetLog()->info("Player strip confirmed for team {} by {} (backup {})", team, eos_id, g_backup_name);
 		Tell(pc, "Removing the skins from your tribe's structures. This takes a little while, I will message you when it is done.");
-	}
-
-	// Entries of connections that no longer exist are dropped, so a returning player is read again (the platform and the
-	// /hideskins choice are fixed per connection). Cheap: runs every few seconds over the connected players only.
-	void PruneConnectionInfo()
-	{
-		if (g_connection_info.empty())
-			return;
-		UWorld* world = AsaApi::GetApiUtils().GetWorld();
-		if (world == nullptr)
-			return;
-		std::unordered_set<UNetConnection*> live;
-		for (auto& weak : world->PlayerControllerListField())
-		{
-			APlayerController* controller = weak.Get();
-			if (controller != nullptr)
-				live.insert(controller->GetNetConnection());
-		}
-		for (auto entry = g_connection_info.begin(); entry != g_connection_info.end();)
-			entry = live.count(entry->first) != 0 ? std::next(entry) : g_connection_info.erase(entry);
 	}
 
 	template <std::string (*Fn)(const std::string&)>
@@ -1381,7 +1507,7 @@ DECLARE_HOOK(UPrimalItem_InventoryLoadedFromSaveGame, void, UPrimalItem*);
 FItemNetInfo* Hook_UPrimalItem_GetItemNetInfo(UPrimalItem* item, FItemNetInfo* result, bool for_client)
 {
 	FItemNetInfo* info = UPrimalItem_GetItemNetInfo_original(item, result, for_client);
-	if (!g_alive || !for_client || info == nullptr || item == nullptr)
+	if (!OnGameThread() || !g_alive || !for_client || info == nullptr || item == nullptr)
 		return info;
 	if (!g_settings.filter_items && !g_settings.block_item_skins_for_consoles && !g_settings.unequip_skin_items_for_consoles)
 		return info;
@@ -1406,7 +1532,7 @@ FItemNetInfo* Hook_UPrimalItem_GetItemNetInfo(UPrimalItem* item, FItemNetInfo* r
 
 		// A skin item that is equipped (the outfit worn on a character) is sent to a blocked viewer as not
 		// equipped, so the client does not apply the look. Only inside a request from a console connection.
-		if (g_settings.unequip_skin_items_for_consoles && g_request.active && g_request.console && std::this_thread::get_id() == g_game_thread
+		if (g_settings.unequip_skin_items_for_consoles && g_request.active && g_request.console
 			&& (item->bIsItemSkin().Get() || ClassNameOfObject(item).find("PrimalItemSkin") != std::string::npos) && info->bIsEquipped().Get())
 		{
 			info->bIsEquipped() = false;
@@ -1417,7 +1543,7 @@ FItemNetInfo* Hook_UPrimalItem_GetItemNetInfo(UPrimalItem* item, FItemNetInfo* r
 		// Console viewers only: blank the skin in the copy built for a ServerRequestItems call made by a console connection.
 		// PC viewers and builds outside a request are untouched. The server item keeps its skin. Mod cosmetic ids are not
 		// part of the net info, so they cannot be blanked here.
-		if (g_settings.block_item_skins_for_consoles && g_request.active && g_request.console && std::this_thread::get_id() == g_game_thread
+		if (g_settings.block_item_skins_for_consoles && g_request.active && g_request.console
 			&& (info->ItemSkinTemplateField().uClass != nullptr || NetModSkinId(info) != 0))
 		{
 			info->ItemSkinTemplateField().uClass = nullptr;
@@ -1445,7 +1571,7 @@ FItemNetInfo* Hook_UPrimalItem_GetItemNetInfo(UPrimalItem* item, FItemNetInfo* r
 // drops), so nothing is applied and a weapon keeps its own weapon template.
 void Hook_UPrimalItem_InitFromNetInfo(UPrimalItem* item, FItemNetInfo* info, UWorld* world)
 {
-	if (g_alive && g_settings.strip_items_on_entry && info != nullptr)
+	if (OnGameThread() && g_alive && g_settings.strip_items_on_entry && info != nullptr)
 	{
 		try
 		{
@@ -1459,7 +1585,7 @@ void Hook_UPrimalItem_InitFromNetInfo(UPrimalItem* item, FItemNetInfo* info, UWo
 				record.item_class = ClassName(info->ItemArchetypeField().uClass);
 				record.skin_class_name = ClassName(skin);
 				record.skin_class_path = ClassPath(skin);
-				if (WriteItemBackup(record))
+				if (WriteEntryBackup(record))
 				{
 					info->ItemSkinTemplateField().uClass = nullptr;
 					++g_counters.items_stripped_on_entry;
@@ -1479,7 +1605,7 @@ void Hook_UPrimalItem_InitFromNetInfo(UPrimalItem* item, FItemNetInfo* info, UWo
 // (null class, id 0) always goes through, and so do the plugin's own Restore calls.
 bool Hook_APrimalStructure_SetStructureSkin(APrimalStructure* structure, TSubclassOf<APrimalStructure>& skin_class, __int64 skin_id, int variant)
 {
-	if (g_alive && g_settings.block_skin_apply && !g_internal_skin_call && structure != nullptr)
+	if (OnGameThread() && g_alive && g_settings.block_skin_apply && !g_internal_skin_call && structure != nullptr)
 	{
 		try
 		{
@@ -1505,7 +1631,7 @@ bool Hook_APrimalStructure_SetStructureSkin(APrimalStructure* structure, TSubcla
 // before the skin is set, so the item and its weapon template stay untouched.
 bool Hook_UPrimalItem_UseItemOntoItem(UPrimalItem* skin_item, UPrimalItem* destination, int additional_data, AShooterPlayerController* pc)
 {
-	if (g_alive && g_settings.block_skin_apply && skin_item != nullptr)
+	if (OnGameThread() && g_alive && g_settings.block_skin_apply && skin_item != nullptr)
 	{
 		try
 		{
@@ -1528,81 +1654,126 @@ bool Hook_UPrimalItem_UseItemOntoItem(UPrimalItem* skin_item, UPrimalItem* desti
 	return UPrimalItem_UseItemOntoItem_original(skin_item, destination, additional_data, pc);
 }
 
-// StripSavedItems: items rebuilt from the save (a character carrying a skinned item across a relog) lose their skin or mod
-// cosmetic, only when the owner is a player or tribe team (NPC gear is left alone). Every change is backed up first.
+namespace
+{
+	void ApplySavedItemStrip(UPrimalItem* item, UClass* skin, const ItemBackupEntry& record)
+	{
+		if (skin)
+		{
+			// The SDK wrapper declares an extra argument. The native symbol takes none.
+			auto item_ref = GetWeakReference(item);
+			NativeCall<void>(item, "UPrimalItem.ServerRemoveItemSkinOnly()");
+			item = item_ref.Get();
+			if (!item)
+				return;
+			++g_counters.items_stripped_on_load;
+		}
+		if (ShouldStripItemModCosmeticOnLoad(g_settings, record.mod_id, record.owner_team))
+		{
+			item->CustomCosmeticModSkinReplacementIDField() = 0;
+			item->CustomCosmeticModSkinVariantIDField() = 0;
+			if (!skin)
+				++g_counters.item_mod_ids_cleared_on_load;
+		}
+		if (g_budget.Take())
+			Log::GetLog()->info("Cosmetic removed on load: {} team={} skin={} mod={}",
+				record.item_class, record.owner_team, record.skin_class_name, record.mod_id);
+	}
+
+	void SubmitSavedItemBackup()
+	{
+		if (g_saved_item_batch.empty() || g_saved_item_backup_pending)
+			return;
+		const size_t count = (std::min)(g_saved_item_batch.size(), kSavedItemBatchLimit);
+		std::vector<ItemBackupEntry> records;
+		std::vector<PendingItemStrip> batch;
+		records.reserve(count);
+		batch.reserve(count);
+		for (size_t i = 0; i < count; ++i)
+		{
+			records.push_back(g_saved_item_batch.front().record);
+			batch.push_back(std::move(g_saved_item_batch.front()));
+			g_saved_item_batch.pop_front();
+		}
+
+		if (g_saved_item_backup_name.empty())
+			g_saved_item_backup_name = "items-" + std::to_string(NowSeconds()) + "-load.jsonl";
+		const auto path = BackupDir() + "/" + g_saved_item_backup_name;
+		SubmitBackup(path, std::move(records), ItemBackupLine,
+			[batch = std::move(batch)](const std::string& error) mutable
+			{
+				g_saved_item_backup_pending = false;
+				if (!error.empty())
+				{
+					g_item_backup_failed = true;
+					g_saved_item_batch.clear();
+					Log::GetLog()->error("Item load backup failed: {}. These skins stay in place", error);
+					return;
+				}
+				for (auto& strip : batch)
+				{
+					auto* item = strip.target.Get();
+					if (!item || !g_settings.strip_items_on_load)
+						continue;
+					const auto& aid = item->ItemIDField();
+					auto* owner = OwnerActor(item);
+					const int team = owner ? owner->TargetingTeamField() : 0;
+					auto* skin = item->ItemSkinTemplateField().uClass;
+					const auto& saved = strip.record;
+					if (aid.ItemID1 != saved.item_id1 || aid.ItemID2 != saved.item_id2 ||
+					    team != saved.owner_team || skin != strip.skin.Get() ||
+					    (skin == nullptr && saved.skin_class_name != "(null)") ||
+					    item->CustomCosmeticModSkinReplacementIDField() != saved.mod_id ||
+					    item->CustomCosmeticModSkinVariantIDField() != saved.variant)
+						continue;
+					const bool allowed = skin ? ShouldStripItemOnLoad(g_settings, saved.skin_class_name, team)
+						: ShouldStripItemModCosmeticOnLoad(g_settings, saved.mod_id, team);
+					if (allowed)
+						ApplySavedItemStrip(item, skin, saved);
+				}
+			});
+		g_saved_item_backup_pending = true;
+	}
+}
+
+// Saved items already exist, so the timer can safely wait for the backup acknowledgement.
 void Hook_UPrimalItem_InventoryLoadedFromSaveGame(UPrimalItem* item)
 {
 	UPrimalItem_InventoryLoadedFromSaveGame_original(item);
-	if (!g_alive || !g_settings.strip_items_on_load || item == nullptr)
+	if (!OnGameThread() || !g_alive || !g_settings.strip_items_on_load || !item)
 		return;
 	try
 	{
-		UClass* skin = item->ItemSkinTemplateField().uClass;
-		const __int64 mod_id_before = item->CustomCosmeticModSkinReplacementIDField();
-		if (skin == nullptr)
-		{
-			// A mod cosmetic is carried as a mod id on the item, with no skin class.
-			if (mod_id_before <= 0)
-				return;
-			AActor* mod_owner = OwnerActor(item);
-			const int mod_team = mod_owner != nullptr ? mod_owner->TargetingTeamField() : 0;
-			const int variant_before = item->CustomCosmeticModSkinVariantIDField();
-			if (ShouldStripItemModCosmeticOnLoad(g_settings, mod_id_before, mod_team))
-			{
-				ItemBackupEntry record;
-				record.kind = "load";
-				record.item_id1 = item->ItemIDField().ItemID1;
-				record.item_id2 = item->ItemIDField().ItemID2;
-				record.item_class = ClassNameOfObject(item);
-				record.skin_class_name = "(null)";
-				record.mod_id = mod_id_before;
-				record.variant = variant_before;
-				record.owner_class = mod_owner != nullptr ? ClassNameOfObject(mod_owner) : "";
-				record.owner_team = mod_team;
-				if (WriteItemBackup(record))
-				{
-					item->CustomCosmeticModSkinReplacementIDField() = 0;
-					item->CustomCosmeticModSkinVariantIDField() = 0;
-					++g_counters.item_mod_ids_cleared_on_load;
-					if (g_budget.Take())
-						Log::GetLog()->info("mod cosmetic cleared on load: {} owner={} team={} mod={}", record.item_class,
-							record.owner_class.empty() ? std::string("(none)") : record.owner_class, mod_team, mod_id_before);
-				}
-			}
+		auto* skin = item->ItemSkinTemplateField().uClass;
+		const auto mod = item->CustomCosmeticModSkinReplacementIDField();
+		if (!skin && mod <= 0)
 			return;
-		}
-		const std::string skin_name = ClassName(skin);
-		AActor* owner = OwnerActor(item);
-		const int owner_team = owner != nullptr ? owner->TargetingTeamField() : 0;
-		if (ShouldStripItemOnLoad(g_settings, skin_name, owner_team))
+		auto* owner = OwnerActor(item);
+		const int team = owner ? owner->TargetingTeamField() : 0;
+		const auto skin_name = ClassName(skin);
+		if (!(skin ? ShouldStripItemOnLoad(g_settings, skin_name, team) :
+		      ShouldStripItemModCosmeticOnLoad(g_settings, mod, team)))
+			return;
+
+		ItemBackupEntry record;
+		record.kind = "load";
+		record.item_id1 = item->ItemIDField().ItemID1;
+		record.item_id2 = item->ItemIDField().ItemID2;
+		record.item_class = ClassNameOfObject(item);
+		record.skin_class_name = skin_name;
+		record.skin_class_path = ClassPath(skin);
+		record.mod_id = mod;
+		record.variant = item->CustomCosmeticModSkinVariantIDField();
+		record.owner_class = owner ? ClassNameOfObject(owner) : "";
+		record.owner_team = team;
+		if (!g_settings.backup_stripped_items)
+			ApplySavedItemStrip(item, skin, record);
+		else if (!g_item_backup_failed)
 		{
-			ItemBackupEntry record;
-			record.kind = "load";
-			record.item_id1 = item->ItemIDField().ItemID1;
-			record.item_id2 = item->ItemIDField().ItemID2;
-			record.item_class = ClassNameOfObject(item);
-			record.skin_class_name = skin_name;
-			record.skin_class_path = ClassPath(skin);
-			record.mod_id = item->CustomCosmeticModSkinReplacementIDField();
-			record.variant = item->CustomCosmeticModSkinVariantIDField();
-			record.owner_class = owner != nullptr ? ClassNameOfObject(owner) : "";
-			record.owner_team = owner_team;
-			if (WriteItemBackup(record))
-			{
-				// The game's own removal (UPrimalItem::ServerRemoveItemSkinOnly). The AsaApi header wrapper adds a stray
-				// argument, so the call is made here with none.
-				NativeCall<void>(item, "UPrimalItem.ServerRemoveItemSkinOnly()");
-				// The removal can leave a mod cosmetic id on the item (seen in memory until a save and reload).
-				if (ShouldStripItemModCosmeticOnLoad(g_settings, mod_id_before, owner_team))
-				{
-					item->CustomCosmeticModSkinReplacementIDField() = 0;
-					item->CustomCosmeticModSkinVariantIDField() = 0;
-				}
-				++g_counters.items_stripped_on_load;
-				if (g_budget.Take())
-					Log::GetLog()->info("item skin removed on load: {} owner={} team={} skin={}", record.item_class,
-						record.owner_class.empty() ? std::string("(none)") : record.owner_class, owner_team, skin_name);
-			}
+			if (g_saved_item_batch.size() < kSavedItemQueueLimit)
+				g_saved_item_batch.push_back({GetWeakReference(item), GetWeakReference(skin), std::move(record)});
+			else
+				++g_saved_items_skipped;
 		}
 	}
 	catch (...)
@@ -1632,10 +1803,16 @@ namespace
 	bool g_channel_hook = false;
 	std::ptrdiff_t g_off_channel_actor = -1, g_off_channel_connection = -1, g_off_connection_platform = -1;
 	std::ptrdiff_t g_off_object_class = -1, g_off_skin_class = -1, g_off_skin_id = -1, g_off_skin_variant = -1;
-	std::unordered_map<UClass*, bool> g_structure_class_cache;   // actor class -> is a structure
-	std::unordered_map<UClass*, bool> g_weapon_class_cache;      // actor class -> is a held weapon (AShooterWeapon)
+	struct ReplicatedClass
+	{
+		TWeakObjectPtr<UClass> identity;
+		bool structure = false;
+		bool weapon = false;
+	};
+
+	ReplicationCache<ReplicatedClass, 2048> g_class_cache;
+	ReplicationCache<bool, 4096> g_weapon_logged;
 	UClass* g_weapon_class = nullptr;
-	std::unordered_set<unsigned long long> g_weapon_logged;   // weapon/connection pairs already logged (log once each)
 
 	// PC skin delay (PCStructureSkinsDelay_Seconds, PCStructureSkinsPerSecond): every skinned structure a PC connection
 	// receives goes out plain first and is queued for that connection, which shortens logins at heavily skinned bases.
@@ -1643,21 +1820,99 @@ namespace
 	// it replicates again and this time carries its skin. Structures are tracked by StructureID (no raw actor pointers).
 	struct PcSkinDelayState
 	{
-		long long first_clock = 0;     // g_clock when the connection first replicated a skinned structure
-		long long last_clock = 0;      // g_clock of its latest skinned structure replication
-		long long deferred = 0;        // skinned structure sends that went out plain
-		long long released = 0;        // structures released so far
-		long long flush_us = 0;        // time spent flushing for this connection
-		long long max_tick_us = 0;     // longest single tick of flushing
-		long long start_clock = 0;     // g_clock when releasing started (0 = not started)
-		bool initial_fill_reported = false;
-		std::vector<unsigned int> queue;
-		size_t next = 0;
-		std::unordered_set<unsigned int> queued;
-		std::unordered_set<unsigned int> released_ids;
+		UNetConnection* key = nullptr;
+		TWeakObjectPtr<UNetConnection> connection;
+		struct Metrics
+		{
+			long long first_clock = 0;
+			long long last_clock = 0;
+			long long deferred = 0;
+			long long released = 0;
+			long long flush_us = 0;
+			long long max_tick_us = 0;
+			long long start_clock = 0;
+			bool initial_fill_reported = false;
+		} stats;
+
+		void Reset(UNetConnection* next)
+		{
+			connection = GetWeakReference(next);
+			key = next;
+			stats = {};
+			head_ = count_ = tracked_ = 0;
+			generation_ += 2;
+			if (!generation_)
+			{
+				entries_.fill({});
+				generation_ = 2;
+			}
+		}
+
+		// False means already released, or tracking reached its fixed budget for this connection.
+		bool Defer(unsigned id)
+		{
+			Entry& entry = Find(id);
+			if ((entry.stamp & ~1u) == generation_)
+				return (entry.stamp & 1u) == 0;
+			if (tracked_ == queue_.size())
+				return false;
+			entry = {id, generation_};
+			queue_[(head_ + count_) % queue_.size()] = id;
+			++count_;
+			++tracked_;
+			return true;
+		}
+
+		size_t Pending() const { return count_; }
+
+		unsigned ReleaseOne()
+		{
+			const unsigned id = queue_[head_];
+			head_ = (head_ + 1) % queue_.size();
+			--count_;
+			Find(id).stamp |= 1;
+			return id;
+		}
+
+	private:
+		struct Entry { unsigned id; unsigned stamp; };
+		Entry& Find(unsigned id)
+		{
+			size_t i = (id ^ (id >> 13)) & (entries_.size() - 1);
+			while ((entries_[i].stamp & ~1u) == generation_ && entries_[i].id != id)
+				i = (i + 1) & (entries_.size() - 1);
+			return entries_[i];
+		}
+
+		std::array<Entry, 16384> entries_{};
+		std::array<unsigned, 8192> queue_{};
+		size_t head_ = 0, count_ = 0, tracked_ = 0;
+		unsigned generation_ = 2;
 	};
-	std::unordered_map<UNetConnection*, PcSkinDelayState> g_pc_skin_delay;
+	std::array<PcSkinDelayState, 128> g_pc_skin_delay;
+	PcSkinDelayState* g_last_pc_delay = nullptr;
 	UClass* g_structure_class = nullptr;
+
+	PcSkinDelayState* DelayFor(UNetConnection* connection)
+	{
+		if (g_last_pc_delay && g_last_pc_delay->key == connection && g_last_pc_delay->connection.Get() == connection)
+			return g_last_pc_delay;
+		PcSkinDelayState* free_slot = nullptr;
+		for (auto& state : g_pc_skin_delay)
+		{
+			if (state.key == connection)
+			{
+				if (state.connection.Get() != connection)
+					state.Reset(connection);
+				return g_last_pc_delay = &state;
+			}
+			if (!state.key && !free_slot)
+				free_slot = &state;
+		}
+		if (free_slot)
+			free_slot->Reset(connection);
+		return g_last_pc_delay = free_slot;
+	}
 
 	std::ptrdiff_t FieldOffset(void* base, const char* name)
 	{
@@ -1680,10 +1935,12 @@ namespace
 	// cannot be read yet (the player controller is set up after the connection opens).
 	ConnectionInfo InfoFor(UNetConnection* connection)
 	{
-		const auto found = g_connection_info.find(connection);
-		if (found != g_connection_info.end())
-			return found->second;
+		const auto key = reinterpret_cast<uintptr_t>(connection);
+		auto* found = g_connection_info.Find(key);
+		if (found && found->connection.Get() == connection)
+			return *found;
 		ConnectionInfo info;
+		info.connection = GetWeakReference(connection);
 		if (g_settings.read_connection_platform)
 		{
 			if (g_off_connection_platform < 0)
@@ -1704,7 +1961,7 @@ namespace
 				Log::GetLog()->info("{}: {} (connection platform {}) is handled as a console player",
 					info.opted_in ? "/hideskins" : "TreatAsConsolePlayers", eos_id, ConnectionPlatformLabel(info.platform));
 		}
-		g_connection_info[connection] = info;
+		g_connection_info.Store(key, info);
 		return info;
 	}
 
@@ -1720,7 +1977,7 @@ namespace
 void Hook_AShooterPlayerController_ClientAddActorItem(AShooterPlayerController* pc, UPrimalInventoryComponent* inventory, FItemNetInfo& info, bool a, bool b,
 	bool c)
 {
-	if (g_alive && g_settings.block_item_skins_for_consoles && pc != nullptr && std::this_thread::get_id() == g_game_thread)
+	if (OnGameThread() && g_alive && g_settings.block_item_skins_for_consoles && pc != nullptr)
 	{
 		try
 		{
@@ -1763,8 +2020,7 @@ void Hook_AShooterPlayerController_ClientAddActorItem(AShooterPlayerController* 
 
 void Hook_UPrimalInventoryComponent_ServerRequestItems(UPrimalInventoryComponent* inventory, AShooterPlayerController* for_pc, bool equipped, bool first_spawn)
 {
-	if (!g_alive || !(g_settings.block_item_skins_for_consoles || g_settings.unequip_skin_items_for_consoles) || g_request.active
-		|| std::this_thread::get_id() != g_game_thread)
+	if (!OnGameThread() || !g_alive || !(g_settings.block_item_skins_for_consoles || g_settings.unequip_skin_items_for_consoles) || g_request.active)
 	{
 		UPrimalInventoryComponent_ServerRequestItems_original(inventory, for_pc, equipped, first_spawn);
 		return;
@@ -1839,23 +2095,83 @@ void Hook_UPrimalInventoryComponent_ServerRequestItems(UPrimalInventoryComponent
 bool g_request_hook = false;
 bool g_add_item_hook = false;
 
+struct ReplicationSkin
+{
+	TWeakObjectPtr<AActor> actor;
+	UClass* skin = nullptr;
+	long long id = 0;
+	int variant = 0;
+	bool weapon = false;
+	bool count_structure = false;
+
+	void SaveAndBlank()
+	{
+		auto* target = actor.Get();
+		if (!target)
+			return;
+		if (weapon)
+		{
+			auto* item = &static_cast<AShooterWeapon*>(target)->AssociatedItemNetInfoField();
+			skin = std::exchange(item->ItemSkinTemplateField().uClass, nullptr);
+			id = std::exchange(NetModSkinId(item), 0);
+			variant = std::exchange(NetModSkinVariant(item), 0);
+			return;
+		}
+
+		skin = ReadAt<UClass*>(target, g_off_skin_class);
+		id = ReadAt<__int64>(target, g_off_skin_id);
+		variant = ReadAt<int>(target, g_off_skin_variant);
+		WriteAt<UClass*>(target, g_off_skin_class, nullptr);
+		WriteAt<__int64>(target, g_off_skin_id, 0);
+		WriteAt<int>(target, g_off_skin_variant, 0);
+	}
+
+	void Restore()
+	{
+		auto* target = actor.Get();
+		if (!target)
+			return;
+		if (weapon)
+		{
+			auto* item = &static_cast<AShooterWeapon*>(target)->AssociatedItemNetInfoField();
+			item->ItemSkinTemplateField().uClass = skin;
+			NetModSkinId(item) = id;
+			NetModSkinVariant(item) = variant;
+			return;
+		}
+
+		WriteAt<UClass*>(target, g_off_skin_class, skin);
+		WriteAt<__int64>(target, g_off_skin_id, id);
+		WriteAt<int>(target, g_off_skin_variant, variant);
+	}
+};
+
+thread_local ReplicationSkin* g_replication_skin = nullptr;
+
 __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 {
-	if (!g_alive || !(g_settings.block_structure_skins_for_consoles || g_settings.block_item_skins_for_consoles
-		|| g_settings.pc_structure_skins_delay_seconds > 0)
-		|| channel == nullptr || std::this_thread::get_id() != g_game_thread)
+	if (!OnGameThread() || !g_alive || !(g_settings.block_structure_skins_for_consoles || g_settings.block_item_skins_for_consoles
+		|| g_settings.pc_structure_skins_delay_seconds > 0) || channel == nullptr)
 		return UActorChannel_ReplicateActor_original(channel);
 
+	ReplicationSkin skin_state;
+	auto* outer = std::exchange(g_replication_skin, &skin_state);
+	if (outer)
+		outer->Restore();
+
+	auto restore = [&](void*) noexcept
+	{
+		g_replication_skin = outer;
+		skin_state.Restore();
+		if (skin_state.count_structure)
+			++g_counters.structure_skins_blanked_for_console;
+		if (outer)
+			outer->SaveAndBlank();
+	};
+	// A nested viewer sees the real skin during preparation. The outer viewer's temporary fields
+	// resume after the nested call completes.
+	const std::unique_ptr<void, decltype(restore)> restore_on_exit(channel, restore);
 	ConnectionInfo info;
-	AActor* blank_actor = nullptr;
-	bool blank_for_viewer = false;   // blanked because the viewer is blocked (counted), not because of the PC skin delay
-	UClass* saved_class = nullptr;
-	__int64 saved_id = 0;
-	int saved_variant = 0;
-	FItemNetInfo* weapon_info = nullptr;
-	UClass* weapon_saved_skin = nullptr;
-	long long weapon_saved_mod = 0;
-	int weapon_saved_variant = 0;
 	try
 	{
 		if (g_off_channel_actor < 0)
@@ -1869,33 +2185,25 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 			if (g_off_object_class < 0)
 				g_off_object_class = FieldOffset(actor, "UObjectBase.ClassPrivate");
 			UClass* cls = ReadAt<UClass*>(actor, g_off_object_class);
-			bool is_structure = false;
-			const auto found = g_structure_class_cache.find(cls);
-			if (found != g_structure_class_cache.end())
-				is_structure = found->second;
-			else
+			const auto class_key = reinterpret_cast<uintptr_t>(cls);
+			auto* cached = g_class_cache.Find(class_key);
+			ReplicatedClass result;
+			if (cls && cached && cached->identity.Get() == cls)
+				result = *cached;
+			else if (cls)
 			{
-				if (g_structure_class == nullptr)
+				if (!g_structure_class)
 					g_structure_class = APrimalStructure::GetPrivateStaticClass();
-				is_structure = cls != nullptr && g_structure_class != nullptr && actor->IsA(g_structure_class);
-				g_structure_class_cache[cls] = is_structure;
+				if (!g_weapon_class)
+					g_weapon_class = AShooterWeapon::GetPrivateStaticClass();
+				result = {GetWeakReference(cls), g_structure_class && actor->IsA(g_structure_class),
+				          g_weapon_class && actor->IsA(g_weapon_class)};
+				g_class_cache.Store(class_key, result);
 			}
-			// A held weapon carries a copy of its item's net info, replicated with the weapon actor. For a console connection
-			// the skin and mod id in that copy are blanked for this connection only, then put back.
-			if (!is_structure && g_settings.block_item_skins_for_consoles)
+			// A held weapon carries a copy of its item's net info. Conceal its skin for this viewer only.
+			if (!result.structure && g_settings.block_item_skins_for_consoles)
 			{
-				bool is_weapon = false;
-				const auto wfound = g_weapon_class_cache.find(cls);
-				if (wfound != g_weapon_class_cache.end())
-					is_weapon = wfound->second;
-				else
-				{
-					if (g_weapon_class == nullptr)
-						g_weapon_class = AShooterWeapon::GetPrivateStaticClass();
-					is_weapon = cls != nullptr && g_weapon_class != nullptr && actor->IsA(g_weapon_class);
-					g_weapon_class_cache[cls] = is_weapon;
-				}
-				if (is_weapon)
+				if (result.weapon)
 				{
 					FItemNetInfo* held_item_info = &static_cast<AShooterWeapon*>(actor)->AssociatedItemNetInfoField();
 					UClass* held_skin_class = held_item_info->ItemSkinTemplateField().uClass;
@@ -1908,26 +2216,24 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 							viewer_info = InfoFor(connection);
 						if (g_platform_blocks.IsBlocked(viewer_info.platform, viewer_info.test_console))
 						{
-							weapon_info = held_item_info;
-							weapon_saved_skin = held_skin_class;
-							weapon_saved_mod = held_mod_id;
-							weapon_saved_variant = NetModSkinVariant(held_item_info);
-							held_item_info->ItemSkinTemplateField().uClass = nullptr;
-							NetModSkinId(held_item_info) = 0;
-							NetModSkinVariant(held_item_info) = 0;
+							skin_state.actor = GetWeakReference(actor);
+							skin_state.weapon = true;
+							skin_state.SaveAndBlank();
 							++g_counters.weapon_skins_blanked_for_console;
 							const unsigned long long weapon_viewer_key = (static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(connection)) * 1000003ULL)
 								^ static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(actor));
-							if (g_weapon_logged.size() > 4096)
-								g_weapon_logged.clear();
-							if (g_weapon_logged.insert(weapon_viewer_key).second && g_budget.Take())
-								Log::GetLog()->info("held weapon: {} skin={} mod={} blanked for {}", ClassNameOfObject(actor), ClassName(held_skin_class),
-									held_mod_id, ConnectionLabel(viewer_info));
+							if (!g_weapon_logged.Find(weapon_viewer_key))
+							{
+								g_weapon_logged.Store(weapon_viewer_key, true);
+								if (g_budget.Take())
+									Log::GetLog()->info("held weapon: {} skin={} mod={} blanked for {}", ClassNameOfObject(actor),
+										ClassName(held_skin_class), held_mod_id, ConnectionLabel(viewer_info));
+							}
 						}
 					}
 				}
 			}
-			if (is_structure)
+			if (result.structure)
 			{
 				if (g_off_skin_class < 0)
 				{
@@ -1946,30 +2252,23 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 					bool defer = false;
 					if (!is_console && g_settings.pc_structure_skins_delay_seconds > 0 && connection != nullptr)
 					{
-						PcSkinDelayState& st = g_pc_skin_delay[connection];
-						if (st.first_clock == 0)
-							st.first_clock = g_clock;
-						st.last_clock = g_clock;
-						const unsigned int sid = static_cast<APrimalStructure*>(actor)->StructureIDField();
-						if (st.released_ids.find(sid) == st.released_ids.end())
+						if (auto* state = DelayFor(connection))
 						{
-							defer = true;
-							++st.deferred;
-							if (st.queued.insert(sid).second)
-								st.queue.push_back(sid);
+							auto& stats = state->stats;
+							if (stats.first_clock == 0)
+								stats.first_clock = g_clock;
+							stats.last_clock = g_clock;
+							defer = state->Defer(static_cast<APrimalStructure*>(actor)->StructureIDField());
+							if (defer)
+								++stats.deferred;
 						}
 					}
 					if ((g_settings.block_structure_skins_for_consoles && is_console) || defer)
 					{
 						// Blank the skin fields for this connection only; the other connections replicate the real values.
-						blank_actor = actor;
-						saved_class = skin;
-						saved_id = skin_id;
-						saved_variant = ReadAt<int>(actor, g_off_skin_variant);
-						WriteAt<UClass*>(actor, g_off_skin_class, nullptr);
-						WriteAt<__int64>(actor, g_off_skin_id, 0);
-						WriteAt<int>(actor, g_off_skin_variant, 0);
-						blank_for_viewer = !defer;
+						skin_state.actor = GetWeakReference(actor);
+						skin_state.SaveAndBlank();
+						skin_state.count_structure = !defer;
 					}
 				}
 			}
@@ -1979,22 +2278,7 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 	{
 	}
 
-	const __int64 result = UActorChannel_ReplicateActor_original(channel);
-	if (weapon_info != nullptr)
-	{
-		weapon_info->ItemSkinTemplateField().uClass = weapon_saved_skin;
-		NetModSkinId(weapon_info) = weapon_saved_mod;
-		NetModSkinVariant(weapon_info) = weapon_saved_variant;
-	}
-	if (blank_actor != nullptr)
-	{
-		WriteAt<UClass*>(blank_actor, g_off_skin_class, saved_class);
-		WriteAt<__int64>(blank_actor, g_off_skin_id, saved_id);
-		WriteAt<int>(blank_actor, g_off_skin_variant, saved_variant);
-		if (blank_for_viewer)
-			++g_counters.structure_skins_blanked_for_console;
-	}
-	return result;
+	return UActorChannel_ReplicateActor_original(channel);
 }
 
 // The skin change multicasts (SetStructureSkin sends MultiRefreshStructureSkin) carry the class, id and variant as
@@ -2002,21 +2286,23 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 // console already holds the blanked values and has nothing to refresh. PC connections are untouched.
 bool IsSkinMulticast(UObject* function)
 {
-	static std::unordered_map<UObject*, bool> cache;   // game thread only
-	const auto found = cache.find(function);
-	if (found != cache.end())
-		return found->second;
-	const std::string name = function->NameField().ToString().ToString();
-	const bool match = name == "MultiRefreshStructureSkin" || name == "MultiHandleSkinNetMessage";
-	cache[function] = match;
+	struct RpcKind { TWeakObjectPtr<UObject> identity; bool skin; };
+	static ReplicationCache<RpcKind, 1024> cache;
+	const auto key = reinterpret_cast<uintptr_t>(function);
+	auto* found = cache.Find(key);
+	if (found && found->identity.Get() == function)
+		return found->skin;
+	const FString name = function->NameField().ToString();
+	const bool match = name == L"MultiRefreshStructureSkin" || name == L"MultiHandleSkinNetMessage";
+	cache.Store(key, {GetWeakReference(function), match});
 	return match;
 }
 
 void Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate(void* driver, UActorChannel* channel, void* class_cache, void* field_cache, UObject* target,
 	UNetConnection* connection, UObject* function, void* parms, void* out_parms, void* stack, bool is_server, int send_policy, unsigned int& flags)
 {
-	if (g_alive && g_settings.block_structure_skins_for_consoles && function != nullptr && connection != nullptr
-		&& std::this_thread::get_id() == g_game_thread && IsSkinMulticast(function))
+	if (OnGameThread() && g_alive && g_settings.block_structure_skins_for_consoles && function != nullptr && connection != nullptr
+		&& IsSkinMulticast(function))
 	{
 		const ConnectionInfo info = InfoFor(connection);
 		if (g_platform_blocks.IsBlocked(info.platform, info.test_console))
@@ -2037,70 +2323,67 @@ namespace
 	// Runs every second from OnTimer. For each PC connection past its initial delay, releases up to
 	// PCStructureSkinsPerSecond queued structures: marks them released for that connection and flushes them so they
 	// replicate again with the skin. Other connections are unaffected (not released for them = still plain or blocked).
-	size_t PcSkinDelayTracked() { return g_pc_skin_delay.size(); }
+	size_t PcSkinDelayTracked()
+	{
+		return std::count_if(g_pc_skin_delay.begin(), g_pc_skin_delay.end(),
+			[](auto& state) { return state.key && state.connection.Get() == state.key; });
+	}
 
 	void PcSkinDelayTick()
 	{
-		if (!g_alive || g_settings.pc_structure_skins_delay_seconds <= 0 || g_pc_skin_delay.empty())
+		if (!g_alive)
 			return;
 		UWorld* world = AsaApi::GetApiUtils().GetWorld();
-		if (world == nullptr)
-			return;
-		for (auto it = g_pc_skin_delay.begin(); it != g_pc_skin_delay.end();)
+		for (auto& state : g_pc_skin_delay)
 		{
-			PcSkinDelayState& st = it->second;
-			// Forget a connection with no skinned replication for an hour (disconnected, or its address reused later).
-			if (g_clock - st.last_clock > 3600)
+			if (!state.key)
+				continue;
+			auto& stats = state.stats;
+			auto* connection = state.connection.Get();
+			if (!world || connection != state.key || connection->StateField() == EConnectionState::USOCK_Closed ||
+			    g_clock - stats.last_clock > 3600)
 			{
-				it = g_pc_skin_delay.erase(it);
+				state.Reset(nullptr);
 				continue;
 			}
-			if (g_clock - st.first_clock >= g_settings.pc_structure_skins_delay_seconds && st.next < st.queue.size())
+			if (g_settings.pc_structure_skins_delay_seconds <= 0 ||
+			    g_clock - stats.first_clock < g_settings.pc_structure_skins_delay_seconds || !state.Pending())
+				continue;
+
+			if (stats.start_clock == 0)
 			{
-				if (st.start_clock == 0)
+				stats.start_clock = g_clock;
+				Log::GetLog()->info("PC skin delay: filling in skins for a PC connection after {} s ({} structures queued, {} per second)",
+					g_clock - stats.first_clock, state.Pending(), g_settings.pc_structure_skins_per_second);
+			}
+			const auto start = std::chrono::steady_clock::now();
+			int budget = g_settings.pc_structure_skins_per_second;
+			try
+			{
+				while (budget > 0 && state.Pending())
 				{
-					st.start_clock = g_clock;
-					Log::GetLog()->info("PC skin delay: filling in skins for a PC connection after {} s ({} structures queued, {} per second)",
-						g_settings.pc_structure_skins_delay_seconds, st.queue.size() - st.next, g_settings.pc_structure_skins_per_second);
-				}
-				const auto start = std::chrono::steady_clock::now();
-				int budget = g_settings.pc_structure_skins_per_second;
-				try
-				{
-					while (budget > 0 && st.next < st.queue.size())
-					{
-						const unsigned int sid = st.queue[st.next++];
-						st.queued.erase(sid);
-						st.released_ids.insert(sid);
-						APrimalStructure* structure = APrimalStructure::GetFromID(world, sid);
-						if (structure == nullptr)
-							continue;   // destroyed since: nothing to send
-						structure->FlushNetDormancy();
-						structure->ForceNetUpdate(false, false, false);
-						++st.released;
-						--budget;
-					}
-				}
-				catch (...)
-				{
-				}
-				const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
-				st.flush_us += us;
-				st.max_tick_us = (std::max)(st.max_tick_us, us);
-				if (st.next >= st.queue.size())
-				{
-					st.queue.clear();
-					st.next = 0;
+					--budget;
+					const unsigned id = state.ReleaseOne();
+					APrimalStructure* structure = APrimalStructure::GetFromID(world, id);
+					if (!structure)
+						continue;
+					structure->FlushNetDormancy();
+					structure->ForceNetUpdate(false, false, false);
+					++stats.released;
 				}
 			}
-			// Later arrivals still drain through this queue. Report the first drain once per tracked connection.
-			if (st.start_clock != 0 && st.queue.empty() && !st.initial_fill_reported)
+			catch (...)
 			{
-				st.initial_fill_reported = true;
+			}
+			const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+			stats.flush_us += us;
+			stats.max_tick_us = (std::max)(stats.max_tick_us, us);
+			if (!state.Pending() && !stats.initial_fill_reported)
+			{
+				stats.initial_fill_reported = true;
 				Log::GetLog()->info("PC skin delay: done for a PC connection: {} released over {} s, {} plain sends, flush time {} us total, {} us longest tick",
-					st.released, g_clock - st.start_clock, st.deferred, st.flush_us, st.max_tick_us);
+					stats.released, g_clock - stats.start_clock, stats.deferred, stats.flush_us, stats.max_tick_us);
 			}
-			++it;
 		}
 	}
 }
@@ -2141,7 +2424,12 @@ void EnsureChannelHook()
 
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	if (g_game_thread.load() != 0)
+		return;
+
+	g_structure_batch.reserve(1000);
 	Log::Get().Init(PROJECT_NAME);
+	GetAddress(static_cast<const void*>(nullptr), "UNetConnection.State");
 
 	std::string error;
 	if (!ReloadSettings(error))
@@ -2187,7 +2475,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	}
 	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
 
-	g_game_thread = std::this_thread::get_id();
+	g_game_thread.store(GetCurrentThreadId());
 	EnsureChannelHook();
 
 	g_alive = true;
@@ -2201,10 +2489,19 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
+	if (!g_game_thread.exchange(0))
+		return;
 	g_alive = false;
 	g_run = Run::Idle;
-	CloseBackupFile();
-	CloseItemBackup();
+	g_backup_writer.Finish();
+	g_backup_results.Clear();
+	g_structure_batch.clear();
+	g_saved_item_batch.clear();
+	g_saved_item_backup_pending = false;
+	g_saved_item_backup_name.clear();
+	g_saved_items_skipped = 0;
+	if (g_item_backup.is_open())
+		g_item_backup.close();
 
 	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
 	RemoveBoth(kReloadCommand);
@@ -2255,10 +2552,12 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 		g_request_hook = false;
 		g_request = ItemRequest{};
 	}
-	g_structure_class_cache.clear();
-	g_weapon_class_cache.clear();
-	g_weapon_logged.clear();
-	g_pc_skin_delay.clear();
+	g_class_cache.Clear();
+	g_weapon_logged.Clear();
+	for (auto& state : g_pc_skin_delay)
+		state.Reset(nullptr);
+	g_last_pc_delay = nullptr;
+	g_connection_info.Clear();
 	g_weapon_class = nullptr;
 
 	g_counters.Clear();
