@@ -49,3 +49,8 @@ git submodule update --init --recursive
 
 MIT, see [LICENSE](LICENSE). Third-party code compiled into the plugin DLL is listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## Development
+
+Developed with AI assistance (Claude Opus 5.5 and Codex GPT 6.2 Sol). Every change was reviewed and tested on a dedicated test server
+before going live.
