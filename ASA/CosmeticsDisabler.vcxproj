@@ -13,6 +13,8 @@
     
     <ClInclude Include="src\CosmeticsLogic.h" />
     <ClInclude Include="src\Database.h" />
+    <ClInclude Include="src\MysqlGuards.h" />
+    <ClInclude Include="src\PluginGuards.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />

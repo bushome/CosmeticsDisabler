@@ -61,6 +61,7 @@
 
 #include "CosmeticsLogic.h"
 #include "Database.h"   // MariaDB Connector/C wrapper + worker thread (used only with PlayerPreferenceStorage "Database")
+#include "PluginGuards.h"
 
 #include <memory>
 
@@ -224,7 +225,15 @@ namespace
 	long long g_next_db_refresh = 0;
 	bool g_db_loaded = false;                           // the table has been read at least once
 	bool g_db_failing = false;                          // last database job failed (logged once until it recovers)
-	Settings g_chat_registered;                         // the chat command names/flags registered at load (a reload does not re-register)
+	// Everything registered with the API (PluginGuards.h): clearing an entry removes it. The optional hooks
+	// EnsureChannelHook installs are separate HookGuards (g_channel_hook, g_rpc_hook, ...).
+	struct Registrations
+	{
+		std::vector<PluginGuards::HookGuard> hooks;       // always-installed hooks (an entry is empty if that one failed)
+		std::vector<PluginGuards::Registration> commands; // admin console + RCON commands and the timer
+		std::vector<PluginGuards::Registration> chat;     // player chat commands, per config at load (a reload does not re-register)
+	};
+	std::unique_ptr<Registrations> g_registrations;    // created in Plugin_Init, destroyed in Plugin_Unload
 
 	std::vector<BackupEntry> g_restore_entries;
 	size_t g_restore_next = 0;
@@ -1477,16 +1486,24 @@ namespace
 	template <std::string (*Fn)(const std::string&)>
 	void AddBoth(const char* name)
 	{
-		auto& commands = AsaApi::GetCommands();
-		commands.AddConsoleCommand(name, &ConsoleCommand<Fn>);
-		commands.AddRconCommand(name, &RconCommand<Fn>);
+		auto& commands = g_registrations->commands;
+		commands.push_back(PluginGuards::ConsoleCommand(name, &ConsoleCommand<Fn>));
+		commands.push_back(PluginGuards::RconCommand(name, &RconCommand<Fn>));
 	}
 
-	void RemoveBoth(const char* name)
+	// Installs a hook the plugin can run without: returns an empty guard (and the caller logs FAILED) if
+	// SetHook fails, instead of throwing.
+	template <class Detour, class Original>
+	PluginGuards::HookGuard TryHook(const char* name, Detour detour, Original** original)
 	{
-		auto& commands = AsaApi::GetCommands();
-		commands.RemoveConsoleCommand(name);
-		commands.RemoveRconCommand(name);
+		try
+		{
+			return PluginGuards::HookGuard(name, detour, original);
+		}
+		catch (const std::exception&)
+		{
+			return {};
+		}
 	}
 } // namespace
 
@@ -1800,7 +1817,7 @@ DECLARE_HOOK(UNetDriver_ProcessRemoteFunctionForChannelPrivate, void, void*, UAc
 
 namespace
 {
-	bool g_channel_hook = false;
+	PluginGuards::HookGuard g_channel_hook;   // ReplicateActor: installed by EnsureChannelHook, reset in Plugin_Unload
 	std::ptrdiff_t g_off_channel_actor = -1, g_off_channel_connection = -1, g_off_connection_platform = -1;
 	std::ptrdiff_t g_off_object_class = -1, g_off_skin_class = -1, g_off_skin_id = -1, g_off_skin_variant = -1;
 	struct ReplicatedClass
@@ -2092,8 +2109,8 @@ void Hook_UPrimalInventoryComponent_ServerRequestItems(UPrimalInventoryComponent
 	g_request = ItemRequest{};
 }
 
-bool g_request_hook = false;
-bool g_add_item_hook = false;
+PluginGuards::HookGuard g_request_hook;   // installed by EnsureChannelHook, reset in Plugin_Unload
+PluginGuards::HookGuard g_add_item_hook;  // installed by EnsureChannelHook, reset in Plugin_Unload
 
 struct ReplicationSkin
 {
@@ -2388,33 +2405,33 @@ namespace
 	}
 }
 
-bool g_rpc_hook = false;
+PluginGuards::HookGuard g_rpc_hook;       // installed by EnsureChannelHook, reset in Plugin_Unload
 
 void EnsureChannelHook()
 {
-	if (!g_request_hook && (g_settings.block_item_skins_for_consoles || g_settings.unequip_skin_items_for_consoles))
+	if (!g_request_hook.Installed() && (g_settings.block_item_skins_for_consoles || g_settings.unequip_skin_items_for_consoles))
 	{
-		g_request_hook = AsaApi::GetHooks().SetHook(kHookRequestItems, &Hook_UPrimalInventoryComponent_ServerRequestItems,
+		g_request_hook = TryHook(kHookRequestItems, &Hook_UPrimalInventoryComponent_ServerRequestItems,
 			&UPrimalInventoryComponent_ServerRequestItems_original);
-		Log::GetLog()->info("Hook (item request filter): ServerRequestItems {}", g_request_hook ? "ok" : "FAILED");
+		Log::GetLog()->info("Hook (item request filter): ServerRequestItems {}", g_request_hook.Installed() ? "ok" : "FAILED");
 	}
-	if (!g_add_item_hook && g_settings.block_item_skins_for_consoles)
+	if (!g_add_item_hook.Installed() && g_settings.block_item_skins_for_consoles)
 	{
-		g_add_item_hook = AsaApi::GetHooks().SetHook(kHookAddActorItem, &Hook_AShooterPlayerController_ClientAddActorItem,
+		g_add_item_hook = TryHook(kHookAddActorItem, &Hook_AShooterPlayerController_ClientAddActorItem,
 			&AShooterPlayerController_ClientAddActorItem_original);
-		Log::GetLog()->info("Hook (single item filter): ClientAddActorItem {}", g_add_item_hook ? "ok" : "FAILED");
+		Log::GetLog()->info("Hook (single item filter): ClientAddActorItem {}", g_add_item_hook.Installed() ? "ok" : "FAILED");
 	}
-	if (!g_channel_hook && (g_settings.block_structure_skins_for_consoles || g_settings.block_item_skins_for_consoles
+	if (!g_channel_hook.Installed() && (g_settings.block_structure_skins_for_consoles || g_settings.block_item_skins_for_consoles
 		|| g_settings.pc_structure_skins_delay_seconds > 0))
 	{
-		g_channel_hook = AsaApi::GetHooks().SetHook(kHookReplicateActor, &Hook_UActorChannel_ReplicateActor, &UActorChannel_ReplicateActor_original);
-		Log::GetLog()->info("Hook (per-viewer structure and weapon skins): ReplicateActor {}", g_channel_hook ? "ok" : "FAILED");
+		g_channel_hook = TryHook(kHookReplicateActor, &Hook_UActorChannel_ReplicateActor, &UActorChannel_ReplicateActor_original);
+		Log::GetLog()->info("Hook (per-viewer structure and weapon skins): ReplicateActor {}", g_channel_hook.Installed() ? "ok" : "FAILED");
 	}
-	if (!g_rpc_hook && g_settings.block_structure_skins_for_consoles)
+	if (!g_rpc_hook.Installed() && g_settings.block_structure_skins_for_consoles)
 	{
-		g_rpc_hook = AsaApi::GetHooks().SetHook(kHookRemoteFunction, &Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate,
+		g_rpc_hook = TryHook(kHookRemoteFunction, &Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate,
 			&UNetDriver_ProcessRemoteFunctionForChannelPrivate_original);
-		Log::GetLog()->info("Hook (skin multicast filter): ProcessRemoteFunctionForChannelPrivate {}", g_rpc_hook ? "ok" : "FAILED");
+		Log::GetLog()->info("Hook (skin multicast filter): ProcessRemoteFunctionForChannelPrivate {}", g_rpc_hook.Installed() ? "ok" : "FAILED");
 	}
 }
 
@@ -2427,6 +2444,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	if (g_game_thread.load() != 0)
 		return;
 
+	g_registrations = std::make_unique<Registrations>();
 	g_structure_batch.reserve(1000);
 	Log::Get().Init(PROJECT_NAME);
 	GetAddress(static_cast<const void*>(nullptr), "UNetConnection.State");
@@ -2444,14 +2462,20 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		g_budget.Reset(g_settings.max_detail_lines_per_summary);
 	}
 
-	auto& hooks = AsaApi::GetHooks();
-	const bool ok_item = hooks.SetHook(kHookItemNetInfo, &Hook_UPrimalItem_GetItemNetInfo, &UPrimalItem_GetItemNetInfo_original);
-	const bool ok_apply = hooks.SetHook(kSetSkinSymbol, &Hook_APrimalStructure_SetStructureSkin, &APrimalStructure_SetStructureSkin_original);
+	// The plugin keeps running (and logs FAILED) when one of these can't be installed.
+	auto& hooks = g_registrations->hooks;
+	hooks.push_back(TryHook(kHookItemNetInfo, &Hook_UPrimalItem_GetItemNetInfo, &UPrimalItem_GetItemNetInfo_original));
+	const bool ok_item = hooks.back().Installed();
+	hooks.push_back(TryHook(kSetSkinSymbol, &Hook_APrimalStructure_SetStructureSkin, &APrimalStructure_SetStructureSkin_original));
+	const bool ok_apply = hooks.back().Installed();
 	Log::GetLog()->info("Hooks: item net info {}, skin apply guard {}", ok_item ? "ok" : "FAILED", ok_apply ? "ok" : "FAILED");
-	const bool ok_init = hooks.SetHook(kHookInitFromNetInfo, &Hook_UPrimalItem_InitFromNetInfo, &UPrimalItem_InitFromNetInfo_original);
-	const bool ok_load = hooks.SetHook(kHookLoadedFromSave, &Hook_UPrimalItem_InventoryLoadedFromSaveGame, &UPrimalItem_InventoryLoadedFromSaveGame_original);
+	hooks.push_back(TryHook(kHookInitFromNetInfo, &Hook_UPrimalItem_InitFromNetInfo, &UPrimalItem_InitFromNetInfo_original));
+	const bool ok_init = hooks.back().Installed();
+	hooks.push_back(TryHook(kHookLoadedFromSave, &Hook_UPrimalItem_InventoryLoadedFromSaveGame, &UPrimalItem_InventoryLoadedFromSaveGame_original));
+	const bool ok_load = hooks.back().Installed();
 	Log::GetLog()->info("Hook (saved item strip): InventoryLoadedFromSaveGame {}", ok_load ? "ok" : "FAILED");
-	const bool ok_use = hooks.SetHook(kHookUseItemOntoItem, &Hook_UPrimalItem_UseItemOntoItem, &UPrimalItem_UseItemOntoItem_original);
+	hooks.push_back(TryHook(kHookUseItemOntoItem, &Hook_UPrimalItem_UseItemOntoItem, &UPrimalItem_UseItemOntoItem_original));
+	const bool ok_use = hooks.back().Installed();
 	Log::GetLog()->info("Hook (item skin apply guard): UseItemOntoItem {}", ok_use ? "ok" : "FAILED");
 	Log::GetLog()->info("Hook (item strip on entry): InitFromNetInfo {}", ok_init ? "ok" : "FAILED");
 
@@ -2463,17 +2487,16 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	AddBoth<&RunStripTribe>(kStripTribeCommand);
 	LoadPreferences();
 	{
-		auto& commands = AsaApi::GetCommands();
+		auto& chat = g_registrations->chat;   // the guards remember exactly what was added
 		if (g_settings.enable_player_hide_commands)
 		{
-			commands.AddChatCommand(FString(g_settings.hide_skins_command), &ChatHide);
-			commands.AddChatCommand(FString(g_settings.show_skins_command), &ChatShow);
+			chat.push_back(PluginGuards::ChatCommand(FString(g_settings.hide_skins_command), &ChatHide));
+			chat.push_back(PluginGuards::ChatCommand(FString(g_settings.show_skins_command), &ChatShow));
 		}
 		if (g_settings.enable_player_strip)
-			commands.AddChatCommand(FString(g_settings.strip_skins_command), &ChatStrip);
-		g_chat_registered = g_settings;   // remembered so unload removes exactly what was added
+			chat.push_back(PluginGuards::ChatCommand(FString(g_settings.strip_skins_command), &ChatStrip));
 	}
-	AsaApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
+	g_registrations->commands.push_back(PluginGuards::TimerCallback(kTimerId, &OnTimer));
 
 	g_game_thread.store(GetCurrentThreadId());
 	EnsureChannelHook();
@@ -2503,53 +2526,20 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	if (g_item_backup.is_open())
 		g_item_backup.close();
 
-	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	RemoveBoth(kReloadCommand);
-	RemoveBoth(kScanCommand);
-	RemoveBoth(kStripCommand);
-	RemoveBoth(kRestoreCommand);
-	RemoveBoth(kStatusCommand);
-	RemoveBoth(kStripTribeCommand);
-	{
-		auto& commands = AsaApi::GetCommands();
-		if (g_chat_registered.enable_player_hide_commands)
-		{
-			commands.RemoveChatCommand(FString(g_chat_registered.hide_skins_command));
-			commands.RemoveChatCommand(FString(g_chat_registered.show_skins_command));
-		}
-		if (g_chat_registered.enable_player_strip)
-			commands.RemoveChatCommand(FString(g_chat_registered.strip_skins_command));
-	}
+	g_registrations->commands.clear();   // the timer and the admin commands
+	g_registrations->chat.clear();
 	g_scope_team = 0;
 	g_scope_requester.clear();
 	g_scope_admin = false;
 	StopPreferenceDb();
 
-	auto& hooks = AsaApi::GetHooks();
-	hooks.DisableHook(kHookItemNetInfo, &Hook_UPrimalItem_GetItemNetInfo);
-	hooks.DisableHook(kSetSkinSymbol, &Hook_APrimalStructure_SetStructureSkin);
-	hooks.DisableHook(kHookInitFromNetInfo, &Hook_UPrimalItem_InitFromNetInfo);
-	hooks.DisableHook(kHookLoadedFromSave, &Hook_UPrimalItem_InventoryLoadedFromSaveGame);
-	hooks.DisableHook(kHookUseItemOntoItem, &Hook_UPrimalItem_UseItemOntoItem);
-	if (g_channel_hook)
+	g_registrations.reset();   // disables the always-installed hooks that installed
+	g_channel_hook.Reset();
+	g_rpc_hook.Reset();
+	g_add_item_hook.Reset();
+	if (g_request_hook.Installed())
 	{
-		hooks.DisableHook(kHookReplicateActor, &Hook_UActorChannel_ReplicateActor);
-		g_channel_hook = false;
-	}
-	if (g_rpc_hook)
-	{
-		hooks.DisableHook(kHookRemoteFunction, &Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate);
-		g_rpc_hook = false;
-	}
-	if (g_add_item_hook)
-	{
-		hooks.DisableHook(kHookAddActorItem, &Hook_AShooterPlayerController_ClientAddActorItem);
-		g_add_item_hook = false;
-	}
-	if (g_request_hook)
-	{
-		hooks.DisableHook(kHookRequestItems, &Hook_UPrimalInventoryComponent_ServerRequestItems);
-		g_request_hook = false;
+		g_request_hook.Reset();
 		g_request = ItemRequest{};
 	}
 	g_class_cache.Clear();
