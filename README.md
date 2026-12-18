@@ -18,7 +18,7 @@ cosmetics) from reaching clients, to stop the crashes that come with downloading
 players are hit hardest), plus an optional admin command to strip cosmetics off everything without removing the
 item, structure or creature they are on.
 
-**Status: 0.7.** Console players get no structure or item skins by default (PC players keep theirs; nothing on the
+**Status: ASA 1.3 release (0.7 feature baseline).** Console players get no structure or item skins by default (PC players keep theirs; nothing on the
 server changes); structure blocking is verified on Xbox Series X, Series S and PS5, item blocking so far with PC players
 handled as consoles. Which platforms are blocked is a list (added in 0.61). Opt-in `/hideskins` for PC players (file or
 MariaDB storage shared across a cluster). An optional PC skin delay shortens logins at heavily skinned bases.
@@ -49,6 +49,14 @@ git submodule update --init --recursive
 
 MIT, see [LICENSE](LICENSE). Third-party code compiled into the plugin DLL is listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## ASA 1.3 release
+
+[Download ASA v1.3](https://github.com/bushome/CosmeticsDisabler/releases/tag/v1.3) — rebuilt against [AsaApi 3.0](https://github.com/bushome/AsaApi/releases/tag/v3.0). The published ASA ZIP matches the local package by SHA-256; its DLL reports file version `1.3.0.0`, product version `1.3`, and the bundled `PluginInfo.json` reports `1.3`.
+
+- Coordinated ASA build/version update; no new plugin gameplay features are introduced by the version bump. Existing configs and databases should be retained.
+- AsaApi's fork release is 3.0, but the plugin-facing API compatibility value remains 2.11. The plugin's existing minimum API requirement has not been raised by this version bump.
+- Package integrity/version validation is not a substitute for individual live-server regression testing of the rebuilt plugin.
 
 ## Development
 
