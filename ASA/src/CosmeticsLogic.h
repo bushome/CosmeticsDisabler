@@ -810,8 +810,8 @@ namespace CosmeticsLogic
 		case 0: return "Unset(0)";
 		case 1: return "PC(1)";
 		case 2: return "Xbox?(2)";
-		case 3: return "XboxSeriesX?(3)";
-		case 4: return "XboxSeriesS?(4)";
+		case 3: return "XboxSeriesX(3)";
+		case 4: return "XboxSeriesS(4)";
 		case 5: return "PS5(5)";
 		case 6: return "Unknown(6)";
 		default: return "Other(" + std::to_string(platform) + ")";

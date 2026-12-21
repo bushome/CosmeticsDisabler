@@ -353,8 +353,8 @@ static void TestPlatform()
 {
 	CHECK(ConnectionPlatformLabel(-1) == "NotRead");
 	CHECK(ConnectionPlatformLabel(1) == "PC(1)");
-	CHECK(ConnectionPlatformLabel(3) == "XboxSeriesX?(3)");
-	CHECK(ConnectionPlatformLabel(4) == "XboxSeriesS?(4)");
+	CHECK(ConnectionPlatformLabel(3) == "XboxSeriesX(3)");
+	CHECK(ConnectionPlatformLabel(4) == "XboxSeriesS(4)");
 	CHECK(ConnectionPlatformLabel(6) == "Unknown(6)");
 	CHECK(ConnectionPlatformLabel(42) == "Other(42)");
 	CHECK(!HasCosmeticId(0) && !HasCosmeticId(-1) && HasCosmeticId(123));
