@@ -6,7 +6,7 @@
   //               every DatabaseRefresh_Seconds (5 - 3600); a choice made on another map is picked up by the next read,
   //               so a player who moves maps within that time may need one more relog. Reads and writes run on a
   //               background thread; if the database is down the server keeps the last list it read and logs the
-  //               error once. The database user needs CREATE (once), SELECT, INSERT, UPDATE and DELETE on the table.
+  //               error once. The database user needs CREATE and ALTER (once), SELECT, INSERT, UPDATE and DELETE on the table.
   "PlayerPreferenceStorage": "File",
   "DatabaseRefresh_Seconds": 30,
   "Database": {
@@ -58,6 +58,9 @@
   // Player chat commands. Command names start with a slash and are registered when the server starts (changing
   // them or switching a feature on needs a restart, not just a reload).
   //
+  // Both commands take an optional word: structures (structure skins) or items (armor, weapon and outfit skins). Without a
+  // word they mean all skins.
+  //
   // EnablePlayerHideCommands: a PC player types HideSkinsCommand to be handled like a console player (skins
   // blanked for them by the console filters) and ShowSkinsCommand to go back. Each needs a relog to apply. The
   // choice is kept by EOS ID, in a file or a database (PlayerPreferenceStorage below). It only does something while
@@ -66,6 +69,20 @@
   "EnablePlayerHideCommands": false,
   "HideSkinsCommand": "/hideskins",
   "ShowSkinsCommand": "/showskins",
+
+  // What a player on a blocked platform (consoles) may turn back on for themselves with ShowSkinsCommand:
+  //   "None"        nothing (default)
+  //   "Items"       armor, weapon and outfit skins; the sensible choice for most servers
+  //   "Structures"  structure skins
+  //   "All"         both. Structure skins are what crashes consoles at big bases; players get a warning when they turn them on.
+  // Needs EnablePlayerHideCommands. Lowering it takes effect at each player's next login. CosmeticsDisabler.ResetPlayer <EOS ID>
+  // clears one player's choice.
+  "PlayersMayUnblock": "None",
+
+  // Safety net for players who turned structure skins on themselves. When two sessions in a row end within this many seconds of
+  // joining, each followed by a new login within 15 minutes, structure skins are blocked for that player again and they are told
+  // why. The server cannot tell a crash from quitting. Does not touch AllowSkinsForPlayers. 0 = off, up to 900.
+  "AutoReblock_Seconds": 180,
 
   // EnablePlayerStrip: any member of a tribe can type StripSkinsCommand for a report of how many of the tribe's
   // structures on this map carry a skin, then "StripSkinsCommand confirm" (within 10 minutes) to remove them.
@@ -106,10 +123,21 @@
   // Called ReleaseStructureSkinsPerSecond before 0.7; the old name still works.
   "PCStructureSkinsPerSecond": 50,
 
+  // Players who keep seeing skins although their platform is blocked, for example a console player who asked for it. Each entry
+  // is an EOS ID, alone for all skins or followed by one group:
+  //   "0123456789abcdef0123456789abcdef"             all skins
+  //   "0123456789abcdef0123456789abcdef items"       armor, weapon and outfit skins; structure skins stay hidden
+  //   "0123456789abcdef0123456789abcdef structures"  structure skins only
+  // Applies to that player's view only. They download and display those skins again, with the crash risk that comes with it;
+  // structure skins are the heavy part. What a listed player hides with /hideskins stays hidden. FilterItems and the strips
+  // apply to everyone and ignore this list. Run Reload, then the player relogs.
+  "AllowSkinsForPlayers": [],
+
   // Which connection platforms get no skins (structures, items and skin-change messages). Default [3, 4, 5]: Xbox Series X,
   // Xbox Series S, PS5. Measured on real consoles: 1 PC (GeForce Now too), 3 Series X, 4 Series S, 5 PS5. To block only the
   // Series S: [4]. [] blocks no listed platform. Entries are whole numbers 0 - 255; listing 1 would hide skins from PC players.
-  // Needs ReadConnectionPlatform. TreatAsConsolePlayers and /hideskins players are blocked whatever this says.
+  // Needs ReadConnectionPlatform. TreatAsConsolePlayers and /hideskins players are blocked whatever this says;
+  // AllowSkinsForPlayers lets single players through.
   "BlockSkinsForPlatforms": [3, 4, 5],
 
   // What to do with a platform value that is not 1, 3, 4 or 5 and not listed above: 2, 6, 0 (unset), anything new, or a

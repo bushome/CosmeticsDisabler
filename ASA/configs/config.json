@@ -11,6 +11,8 @@
     "Ssl": false
   },
   "AllowSkinClasses": [],
+  "AllowSkinsForPlayers": [],
+  "AutoReblock_Seconds": 180,
   "BackupStrippedItems": true,
   "BlockItemSkinsForConsoles": true,
   "BlockSkinApply": false,
@@ -28,6 +30,7 @@
   "PCStructureSkinsDelay_Seconds": 0,
   "PCStructureSkinsPerSecond": 50,
   "PlayerStripCooldown_Minutes": 30,
+  "PlayersMayUnblock": "None",
   "ReadConnectionPlatform": true,
   "ScanActorsPerTick": 20000,
   "ShowSkinsCommand": "/showskins",

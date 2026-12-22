@@ -40,6 +40,7 @@ namespace CosmeticsDb
 		Db& operator=(const Db&) = delete;
 
 		const std::string& LastError() const { return last_error_; }
+		unsigned int LastErrorCode() const { return last_error_code_; }   // MySQL error number of the last failed statement, 0 = none
 
 		bool Connect()
 		{
@@ -165,6 +166,7 @@ namespace CosmeticsDb
 		// Runs a statement, reconnecting once if the server went away.
 		bool Run(const std::string& sql)
 		{
+			last_error_code_ = 0;
 			for (int attempt = 0; attempt < 2; ++attempt)
 			{
 				if (!conn_ && !Connect())
@@ -179,6 +181,7 @@ namespace CosmeticsDb
 
 				const unsigned int err = mysql_errno(conn_.get());
 				last_error_ = mysql_error(conn_.get());
+				last_error_code_ = err;
 				// 2006 = server gone away, 2013 = lost connection, 4031 = idle timeout disconnect.
 				// Never retry inside a transaction: the reconnect would silently drop it.
 				if ((err == 2006 || err == 2013 || err == 4031) && !in_transaction_)
@@ -194,6 +197,7 @@ namespace CosmeticsDb
 		DbConfig cfg_;
 		PluginGuards::UniqueMysql conn_;
 		std::string last_error_;
+		unsigned int last_error_code_ = 0;
 		bool in_transaction_ = false;
 	};
 

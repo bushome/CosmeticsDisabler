@@ -16,9 +16,9 @@
 //   CosmeticsDisabler.Status / .Reload
 //
 // Player chat commands (off unless enabled in config.json; names are configurable):
-//   /hideskins, /showskins   a player opts in or out of being handled like a console player (needs a relog); kept in
-//                            hidden_skins_players.json; only does something when BlockItemSkinsForConsoles or
-//                            BlockStructureSkinsForConsoles is on
+//   /hideskins, /showskins   a player hides skins for themselves, or turns them back on where PlayersMayUnblock allows it
+//                            (word: structures or items; needs a relog); kept in hidden_skins_players.json or the database
+//   CosmeticsDisabler.ResetPlayer <EOS ID>   admin: forgets that player's choice
 //   CosmeticsDisabler.StripTribe <tribe id> [confirm]   admin: report, then strip, one tribe's structure skins (needs
 //                            EnableStrip for confirm; no cooldown; backup strip-tribe<id>-<time>.jsonl)
 //   /stripskins [confirm]    report, then strip, the skins on the caller's own tribe's structures (backup per tribe,
@@ -49,6 +49,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <string>
@@ -82,6 +85,7 @@ namespace
 	constexpr const char* kRestoreCommand = PROJECT_NAME ".Restore";
 	constexpr const char* kStatusCommand = PROJECT_NAME ".Status";
 	constexpr const char* kStripTribeCommand = PROJECT_NAME ".StripTribe";
+	constexpr const char* kResetPlayerCommand = PROJECT_NAME ".ResetPlayer";
 	constexpr const char* kTimerId = PROJECT_NAME "_Timer";
 
 	const char* const kHookItemNetInfo = "UPrimalItem.GetItemNetInfo(bool)";
@@ -157,8 +161,9 @@ namespace
 	{
 		TWeakObjectPtr<UNetConnection> connection;
 		int platform = -1;
-		bool test_console = false;   // listed in TreatAsConsolePlayers, or opted in with /hideskins
-		bool opted_in = false;       // the reason is /hideskins (for the log label)
+		SkinGroups hidden = SkinGroups::None;   // hidden whatever the platform: TreatAsConsolePlayers, or chosen with /hideskins
+		SkinGroups allowed = SkinGroups::None;  // kept on a blocked platform: AllowSkinsForPlayers
+		bool opted_in = false;                  // hidden comes from /hideskins (for the log label)
 	};
 	ReplicationCache<ConnectionInfo, 512> g_connection_info;
 
@@ -208,7 +213,7 @@ namespace
 	long long g_next_auto_strip = -1;     // clock value of the next automatic strip (-1 = not scheduled yet)
 
 	// ---- Player commands ----
-	OptInList g_optin;                                  // /hideskins players (hidden_skins_players.json)
+	PlayerChoices g_optin;                                  // /hideskins and /showskins choices (hidden_skins_players.json)
 	int g_scope_team = 0;                               // 0 = whole map; else a player strip limited to this team
 	std::string g_scope_requester;                      // EOS ID of the player who started the scoped run
 	std::unordered_map<int, long long> g_player_report_time;   // team -> epoch seconds of its last report
@@ -223,7 +228,23 @@ namespace
 	CosmeticsDb::GameQueue g_db_results;
 	long long g_optin_write_seq = 0;                    // bumped on every local change; older table reads are dropped
 	long long g_next_db_refresh = 0;
+	std::unordered_map<std::string, long long> g_unsaved_choices;   // changed by the plugin or an admin: EOS ID -> clock of the next save try
+	// Automatic block (AutoReblock_Seconds): players who turned structure skins on and keep dropping out right after joining.
+	struct WatchedSession
+	{
+		TWeakObjectPtr<UNetConnection> connection;
+		double last_receive_time = 0;   // UNetConnection.LastReceiveTime, moves while the client is there
+	};
+	ShortSessionGuard g_short_sessions;
+	std::unordered_map<std::string, WatchedSession> g_watched_sessions;   // by EOS ID, lower case
+	struct Notice
+	{
+		std::string eos_id, text;
+		long long due = 0;
+	};
+	std::vector<Notice> g_notices;                      // messages to players who are still loading in
 	bool g_db_loaded = false;                           // the table has been read at least once
+	bool g_db_has_choice_column = true;                   // false: old table that could not be upgraded, stores "hide all" only
 	bool g_db_failing = false;                          // last database job failed (logged once until it recovers)
 	// Everything registered with the API (PluginGuards.h): clearing an entry removes it. The optional hooks
 	// EnsureChannelHook installs are separate HookGuards (g_channel_hook, g_rpc_hook, ...).
@@ -349,7 +370,7 @@ namespace
 			return;
 		try
 		{
-			g_optin = OptInList::FromJson(nlohmann::json::parse(file, nullptr, true, true));
+			g_optin = ChoicesFromJson(nlohmann::json::parse(file, nullptr, true, true));
 			Log::GetLog()->info("Hidden-skins players loaded: {}", g_optin.Size());
 		}
 		catch (const std::exception& e)
@@ -370,7 +391,7 @@ namespace
 			std::ofstream out(temp, std::ios::out | std::ios::trunc);
 			if (!out.is_open())
 				return false;
-			out << g_optin.ToJson().dump(2) << '\n';
+			out << ChoicesToJson(g_optin).dump(2) << '\n';
 			out.flush();
 			if (!out.good())
 				return false;
@@ -417,30 +438,52 @@ namespace
 		if (!g_db)
 			return;
 		const long long seq = g_optin_write_seq;
-		const std::string sql = SqlSelectPreferences(g_db_config.table);
-		g_db->Post([seq, sql](CosmeticsDb::Db& db)
+		g_db->Post([seq, table = g_db_config.table](CosmeticsDb::Db& db)
 		{
-			auto rows = db.Query(sql);
+			constexpr unsigned int kUnknownColumn = 1054, kNoSuchTable = 1146;
+			bool has_choice_column = true;
+			auto rows = db.Query(SqlSelectPreferences(table, true));
+			if (!rows && db.LastErrorCode() == kNoSuchTable && db.Exec(SqlCreatePreferenceTable(table)) >= 0)
+				rows = db.Query(SqlSelectPreferences(table, true));
+			if (!rows && db.LastErrorCode() == kUnknownColumn)
+			{
+				// A table made by an older version. Another server may add the column at the same moment, so the read decides.
+				std::string alter_error;
+				if (db.Exec(SqlAddChoiceColumn(table)) < 0)
+					alter_error = db.LastError();
+				rows = db.Query(SqlSelectPreferences(table, true));
+				if (!rows && db.LastErrorCode() == kUnknownColumn)
+				{
+					has_choice_column = false;
+					rows = db.Query(SqlSelectPreferences(table, false));
+					g_db_results.Post([alter_error, table]
+					{
+						if (g_db_has_choice_column)
+							Log::GetLog()->error("Player preferences database: could not add the choice column ({}). Hiding all skins still works; hiding one group "
+								"and turning blocked skins on do not until this is run on the database: {}", alter_error, SqlAddChoiceColumn(table));
+					});
+				}
+			}
 			if (!rows)
 			{
 				PostDbOutcome(false, "reading the table", db.LastError());
 				return;
 			}
-			std::vector<std::string> ids;
+			PlayerChoices fresh;
 			for (const auto& row : *rows)
 				if (!row.empty() && row[0])
-					ids.push_back(*row[0]);
+					fresh.Set(*row[0], row.size() > 1 && row[1] ? ChoiceFromText(*row[1]).value_or(kHideAll) : kHideAll);
 			PostDbOutcome(true, "", "");
-			g_db_results.Post([seq, ids = std::move(ids)]
+			g_db_results.Post([seq, has_choice_column, fresh = std::move(fresh)]
 			{
-				if (!g_db || seq != g_optin_write_seq)
+				if (!g_db)
 					return;
-				OptInList fresh;
-				for (const std::string& id : ids)
-					fresh.Add(id);
+				g_db_has_choice_column = has_choice_column;
+				if (seq != g_optin_write_seq || !g_unsaved_choices.empty())
+					return;
 				if (!g_db_loaded || fresh.Size() != g_optin.Size())
 					Log::GetLog()->info("Hidden-skins players (database): {}", fresh.Size());
-				g_optin = std::move(fresh);
+				g_optin = fresh;
 				g_db_loaded = true;
 			});
 		});
@@ -454,7 +497,9 @@ namespace
 			g_db.reset();
 		}
 		g_db_results.Clear();
+		g_unsaved_choices.clear();
 		g_db_loaded = false;
+		g_db_has_choice_column = true;
 		g_db_failing = false;
 	}
 
@@ -498,9 +543,67 @@ namespace
 		LoadOptIn();
 	}
 
+	// A choice changed without the player asking (automatic block, ResetPlayer): memory first, storage on the next tick.
+	void SetChoiceLater(const std::string& eos_id, const SkinChoice& choice)
+	{
+		if (!g_optin.Set(eos_id, choice))
+			return;
+		++g_optin_write_seq;
+		g_unsaved_choices[ToLower(eos_id)] = g_clock;
+	}
+
+	// Failed saves stay queued, and table reads are ignored meanwhile, so an outage cannot bring the old choice back.
+	void SaveChoicesTick()
+	{
+		const long long retry = g_clock + g_settings.database_refresh_seconds;
+		if (!PreferencesInDatabase())
+		{
+			const bool due = std::any_of(g_unsaved_choices.begin(), g_unsaved_choices.end(), [](const auto& entry) { return entry.second <= g_clock; });
+			if (!due)
+				return;
+			if (SaveOptIn())
+			{
+				g_unsaved_choices.clear();
+				return;
+			}
+			Log::GetLog()->error("Could not write {} (retrying every {} s)", OptInPath(), g_settings.database_refresh_seconds);
+			for (auto& [id, next] : g_unsaved_choices)
+				next = retry;
+			return;
+		}
+		if (!g_db)
+			return;
+		constexpr long long kSaving = (std::numeric_limits<long long>::max)();
+		for (auto& [id, next] : g_unsaved_choices)
+		{
+			const SkinChoice choice = g_optin.Get(id);
+			if (next > g_clock || !CanStoreChoice(choice, g_db_has_choice_column))
+				continue;
+			next = kSaving;
+			const std::string sql = SqlSetPreference(g_db_config.table, id, choice, MapLabel(), g_db_has_choice_column);
+			g_db->Post([sql, id, choice](CosmeticsDb::Db& db)
+			{
+				const bool ok = db.Exec(sql) >= 0;
+				PostDbOutcome(ok, "saving a choice", ok ? "" : db.LastError());
+				g_db_results.Post([ok, id, choice]
+				{
+					++g_optin_write_seq;   // a read queued before this save is out of date
+					const auto entry = g_unsaved_choices.find(id);
+					if (entry == g_unsaved_choices.end() || !(g_optin.Get(id) == choice))
+						return;
+					if (ok)
+						g_unsaved_choices.erase(entry);
+					else
+						entry->second = g_clock + g_settings.database_refresh_seconds;
+				});
+			});
+		}
+	}
+
 	void DbTick()
 	{
 		g_db_results.Drain();
+		SaveChoicesTick();
 		if (g_db && g_clock >= g_next_db_refresh)
 		{
 			g_next_db_refresh = g_clock + g_settings.database_refresh_seconds;
@@ -556,7 +659,7 @@ namespace
 			g_config_error.clear();
 			g_budget.Reset(g_settings.max_detail_lines_per_summary);
 			g_item_backup_failed = false;   // a reload tries the item backup file again
-			g_connection_info.Clear();      // TreatAsConsolePlayers may have changed
+			g_connection_info.Clear();      // the player lists may have changed
 			return true;
 		}
 		catch (const std::exception& e)
@@ -709,6 +812,67 @@ namespace
 			return true;
 		}
 		return false;
+	}
+
+	void NoticeTick()
+	{
+		std::erase_if(g_notices, [](const Notice& notice)
+		{
+			if (notice.due > g_clock)
+				return false;
+			NotifyPlayer(notice.eos_id, notice.text);
+			return true;
+		});
+	}
+
+	// Notes when each watched client was last heard from. A crashed client goes silent at once, while its connection stays
+	// open on the server until it times out, so the time of the disconnect would make every session look longer.
+	void SessionTick()
+	{
+		for (auto entry = g_watched_sessions.begin(); entry != g_watched_sessions.end();)
+		{
+			auto& [id, watched] = *entry;
+			UNetConnection* connection = watched.connection.Get();
+			if (connection == nullptr)
+			{
+				entry = g_watched_sessions.erase(entry);
+				continue;
+			}
+			const double heard = *GetNativePointerField<double*>(connection, "UNetConnection.LastReceiveTime");
+			if (heard != watched.last_receive_time)
+			{
+				watched.last_receive_time = heard;
+				g_short_sessions.Heard(id, g_clock);
+			}
+			++entry;
+		}
+		if (g_clock % 60 == 0)
+			g_short_sessions.Prune(g_clock);
+	}
+
+	// A player with structure skins turned on by their own choice has a connection. Blocks them again when their last sessions
+	// all ended right after joining. Returns true when it did.
+	bool ReblockAfterShortSessions(const std::string& eos_id, UNetConnection* connection, int platform)
+	{
+		if (g_settings.auto_reblock_seconds <= 0)
+			return false;
+		const std::string id = ToLower(eos_id);
+		WatchedSession& watched = g_watched_sessions[id];
+		if (watched.connection.Get() == connection)
+			return false;   // same session, looked up again (Reload, full cache)
+		watched = WatchedSession{ GetWeakReference(connection), 0 };
+		if (!g_short_sessions.Join(id, g_clock, g_settings.auto_reblock_seconds))
+			return false;
+		SkinChoice choice = g_optin.Get(id);
+		choice.show = Without(choice.show, SkinGroups::Structures);
+		SetChoiceLater(id, choice);
+		g_watched_sessions.erase(id);
+		g_short_sessions.Forget(id);
+		Log::GetLog()->info("Structure skins blocked again for {} (connection platform {}): {} sessions in a row ended within {} s of joining", eos_id,
+			ConnectionPlatformLabel(platform), ShortSessionGuard::kSessionsInARow, g_settings.auto_reblock_seconds);
+		g_notices.push_back(Notice{ id, "Structure skins were turned off for you: you dropped out right after joining " + std::to_string(ShortSessionGuard::kSessionsInARow)
+			+ " times in a row, which can be a crash caused by skins. Use " + g_settings.show_skins_command + " structures to turn them on again.", g_clock + 45 });
+		return true;
 	}
 
 	// End of a player strip run (finished or stopped): tell the player and update the per-tribe state.
@@ -1101,7 +1265,9 @@ namespace
 	{
 		++g_clock;
 		PcSkinDelayTick();
+		SessionTick();
 		DbTick();
+		NoticeTick();
 		if (!g_config_error.empty() && g_clock % 60 == 0)
 			Log::GetLog()->error("CONFIG NOT LOADED ({}); still on fallback settings (console blocking on). Fix config.json and run {}",
 				g_config_error, kReloadCommand);
@@ -1347,58 +1513,94 @@ namespace
 		return AsaApi::GetApiUtils().GetEOSIDFromController(pc).ToString();
 	}
 
-	// /hideskins and /showskins: the choice is stored by EOS ID and takes effect when the connection is made again.
-	void ChatSetHidden(AShooterPlayerController* pc, bool hide)
+	ConnectionInfo InfoFor(UNetConnection* connection);   // below, with the hooks
+
+	// Skin groups this player does not get because of their platform (AllowSkinsForPlayers already taken into account).
+	SkinGroups BlockedByPlatform(AShooterPlayerController* pc, const std::string& eos_id)
+	{
+		int platform = -1;
+		UNetConnection* connection = *GetNativePointerField<UNetConnection**>(pc, "APlayerController.NetConnection");
+		if (connection != nullptr)
+			platform = InfoFor(connection).platform;
+		SkinGroups blocked = SkinGroups::None;
+		for (SkinGroups group : { SkinGroups::Structures, SkinGroups::Items })
+			if (ConsoleBlockingOn(g_settings, group)
+				&& g_platform_blocks.IsBlocked(platform, SkinGroups::None, g_settings.allow_skins_for_players.Get(eos_id), group))
+				blocked = blocked | group;
+		return blocked;
+	}
+
+	// /hideskins [structures|items] and /showskins [structures|items]: the choice is stored by EOS ID and takes effect when
+	// the connection is made again. No word = all skins. For a player on a blocked platform /showskins turns skins back on,
+	// as far as PlayersMayUnblock allows it.
+	void ChatSetHidden(AShooterPlayerController* pc, FString* message, bool hide)
 	{
 		if (pc == nullptr)
 			return;
 		if (!g_settings.enable_player_hide_commands)
 			return Tell(pc, "This command is not enabled on this server.");
-		if (!ConsoleBlockingOn(g_settings))
-			return Tell(pc, "Skin hiding is not switched on for this server, so this would change nothing.");
+		const std::string word = FirstWord(message != nullptr ? ArgsOf(message->ToString()) : std::string());
+		const auto groups = word.empty() ? std::optional<SkinGroups>(SkinGroups::All) : GroupsFromWord(word);
+		if (!groups)
+		{
+			const std::string& command = hide ? g_settings.hide_skins_command : g_settings.show_skins_command;
+			return Tell(pc, "Use " + command + " for all skins, " + command + " structures for structure skins only, or " + command
+				+ " items for armor, weapon and outfit skins only.");
+		}
+		if (!ConsoleBlockingOn(g_settings, *groups))
+			return Tell(pc, std::string("Hiding ") + GroupsText(*groups) + " is not switched on for this server, so this would change nothing.");
 		const std::string eos_id = EosOf(pc);
-		if (!OptInList::IsValidId(eos_id))
+		if (!IsValidPlayerId(eos_id))
 			return Tell(pc, "Could not read your player ID. Try again in a moment.");
 
 		if (PreferencesInDatabase() && !g_db_loaded)
 			return Tell(pc, "Your saved choice cannot be reached right now. Try again in a minute.");
 
-		if (hide)
+		const SkinGroups may_unblock = g_settings.players_may_unblock;
+		const SkinGroups blocked = BlockedByPlatform(pc, eos_id);
+		const SkinChoice before = g_optin.Get(eos_id);
+		SkinGroups refused = SkinGroups::None;
+		const SkinChoice after = hide ? ApplyHide(before, *groups) : ApplyShow(before, *groups, blocked, may_unblock, refused);
+
+		const SkinGroups hidden = after.hide | Without(blocked, Common(after.show, may_unblock));
+		std::string note;
+		if (refused != SkinGroups::None)
+			note = std::string(" This server keeps ") + GroupsText(refused) + " off for your platform.";
+		if (after == before)
+			return Tell(pc, std::string("Nothing to change: ") + OutcomeText(hidden) + "." + note + (refused == SkinGroups::None ? " If you see something else, relog." : ""));
+		if (PreferencesInDatabase() && !CanStoreChoice(after, g_db_has_choice_column))
+			return Tell(pc, "This server can only hide all skins or undo that at the moment. Tell an admin.");
+
+		if (Overlaps(Without(after.show, before.show), SkinGroups::Structures))
 		{
-			if (g_optin.Contains(eos_id))
-				return Tell(pc, "Skins are already hidden for you. If you still see them, relog.");
-			g_optin.Add(eos_id);
+			note += " Bases with many skins can crash a console. If that happens, use " + g_settings.hide_skins_command + " structures.";
+			if (g_settings.auto_reblock_seconds > 0)
+				note += " If you keep dropping out right after joining, they are turned off again for you.";
 		}
-		else
-		{
-			if (!g_optin.Contains(eos_id))
-				return Tell(pc, "Skins are not hidden for you. Nothing to change.");
-			g_optin.Remove(eos_id);
-		}
-		const std::string done = hide ? "Skins will be hidden for you like on console. Relog (disconnect and join again) to apply it. Use "
-				+ g_settings.show_skins_command + " to undo."
-			: "Skins will show normally again. Relog (disconnect and join again) to apply it.";
+		const std::string done = std::string("After you relog (disconnect and join again), ") + OutcomeText(hidden) + "." + note;
+		g_optin.Set(eos_id, after);
+		g_unsaved_choices.erase(ToLower(eos_id));
 
 		if (PreferencesInDatabase())
 		{
 			// Saved by the worker; the player is told when the database has it (it then counts on every server).
 			++g_optin_write_seq;
-			const std::string sql = SqlSetPreference(g_db_config.table, eos_id, hide, MapLabel());
-			g_db->Post([sql, eos_id, hide, done](CosmeticsDb::Db& db)
+			const std::string sql = SqlSetPreference(g_db_config.table, eos_id, after, MapLabel(), g_db_has_choice_column);
+			g_db->Post([sql, eos_id, before, after, done](CosmeticsDb::Db& db)
 			{
 				const bool ok = db.Exec(sql) >= 0;
 				const std::string error = ok ? "" : db.LastError();
 				PostDbOutcome(ok, "saving a choice", error);
-				g_db_results.Post([ok, eos_id, hide, done]
+				g_db_results.Post([ok, eos_id, before, after, done]
 				{
 					if (!ok)
 					{
 						++g_optin_write_seq;
-						if (hide) g_optin.Remove(eos_id); else g_optin.Add(eos_id);
+						g_optin.Set(eos_id, before);
 						NotifyPlayer(eos_id, "Could not save your choice. Try again in a minute.");
 						return;
 					}
-					Log::GetLog()->info("A player {} skins (EOS {}), saved to the database", hide ? "hides" : "shows", eos_id);
+					Log::GetLog()->info("Player choice of {}: {}, saved to the database", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after));
 					NotifyPlayer(eos_id, done);
 				});
 			});
@@ -1407,17 +1609,34 @@ namespace
 
 		if (!SaveOptIn())
 		{
-			// keep memory and file in step: undo the change
-			if (hide) g_optin.Remove(eos_id); else g_optin.Add(eos_id);
+			g_optin.Set(eos_id, before);   // keep memory and file in step: undo the change
 			Log::GetLog()->error("Could not write {}", OptInPath());
 			return Tell(pc, "Could not save your choice. Tell an admin.");
 		}
-		Log::GetLog()->info("A player {} skins (EOS {}); {} players opted in", hide ? "hides" : "shows", eos_id, g_optin.Size());
+		Log::GetLog()->info("Player choice of {}: {}; {} players in the list", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after), g_optin.Size());
 		Tell(pc, done);
 	}
 
-	void ChatHide(AShooterPlayerController* pc, FString*, int, int) { ChatSetHidden(pc, true); }
-	void ChatShow(AShooterPlayerController* pc, FString*, int, int) { ChatSetHidden(pc, false); }
+	void ChatHide(AShooterPlayerController* pc, FString* message, int, int) { ChatSetHidden(pc, message, true); }
+	void ChatShow(AShooterPlayerController* pc, FString* message, int, int) { ChatSetHidden(pc, message, false); }
+
+	// CosmeticsDisabler.ResetPlayer <EOS ID>: forgets a player's /hideskins and /showskins choice.
+	std::string RunResetPlayer(const std::string& args)
+	{
+		const std::string eos_id = FirstWord(args);
+		if (!detail::IsEosId(eos_id))
+			return std::string("CosmeticsDisabler: use ") + kResetPlayerCommand + " <EOS ID> (32 characters, 0-9 and a-f)";
+		if (!g_settings.enable_player_hide_commands)
+			return "CosmeticsDisabler: the player commands are off (EnablePlayerHideCommands), so there are no choices in use";
+		if (PreferencesInDatabase() && !g_db_loaded)
+			return "CosmeticsDisabler: the saved choices cannot be reached right now, try again in a minute";
+		const SkinChoice before = g_optin.Get(eos_id);
+		if (before == SkinChoice{})
+			return "CosmeticsDisabler: " + eos_id + " has no saved choice";
+		SetChoiceLater(eos_id, SkinChoice{});
+		Log::GetLog()->info("ResetPlayer: {} back to the server's settings (was: {})", eos_id, ChoiceText(before));
+		return "CosmeticsDisabler: " + eos_id + " is back to the server's settings (was: " + ChoiceText(before) + "); it counts from their next login";
+	}
 
 	// /stripskins (report) and /stripskins confirm: removes the skins from the caller's own tribe's structures.
 	void ChatStrip(AShooterPlayerController* pc, FString* message, int, int)
@@ -1948,7 +2167,7 @@ namespace
 		return *reinterpret_cast<T*>(reinterpret_cast<char*>(base) + offset);
 	}
 
-	// Platform of a connection, plus the TreatAsConsolePlayers test override. Cached; not cached while the EOS ID
+	// Platform of a connection, plus the player lists (AllowSkinsForPlayers, TreatAsConsolePlayers, /hideskins). Cached; not cached while the EOS ID
 	// cannot be read yet (the player controller is set up after the connection opens).
 	ConnectionInfo InfoFor(UNetConnection* connection)
 	{
@@ -1964,7 +2183,8 @@ namespace
 				g_off_connection_platform = FieldOffset(connection, "UNetConnection.ConnectionPlatform");
 			info.platform = ReadAt<uint8_t>(connection, g_off_connection_platform);
 		}
-		if (!g_settings.treat_as_console_players.empty() || (g_settings.enable_player_hide_commands && !g_optin.Empty()))
+		if (!g_settings.allow_skins_for_players.Empty() || !g_settings.treat_as_console_players.empty()
+			|| (g_settings.enable_player_hide_commands && !g_optin.Empty()))
 		{
 			AActor* owner = *GetNativePointerField<AActor**>(connection, "UNetConnection.OwningActor");
 			if (owner == nullptr || !owner->IsA(AShooterPlayerController::GetPrivateStaticClass()))
@@ -1972,11 +2192,22 @@ namespace
 			const std::string eos_id = AsaApi::GetApiUtils().GetEOSIDFromController(static_cast<AShooterPlayerController*>(owner)).ToString();
 			if (eos_id.empty())
 				return info;
-			info.opted_in = g_settings.enable_player_hide_commands && g_optin.Contains(eos_id);
-			info.test_console = info.opted_in || IsTreatedAsConsole(g_settings, eos_id);
-			if (info.test_console)
-				Log::GetLog()->info("{}: {} (connection platform {}) is handled as a console player",
-					info.opted_in ? "/hideskins" : "TreatAsConsolePlayers", eos_id, ConnectionPlatformLabel(info.platform));
+			info.hidden = HiddenGroups(g_settings, g_optin, eos_id);
+			info.opted_in = info.hidden != SkinGroups::None && !IsTreatedAsConsole(g_settings, eos_id);
+			const SkinGroups listed = g_settings.allow_skins_for_players.Get(eos_id);
+			SkinGroups unblocked = Without(UnblockedGroups(g_settings, g_optin, eos_id), info.hidden | listed);
+			if (Overlaps(unblocked, SkinGroups::Structures) && g_platform_blocks.IsBlocked(info.platform, SkinGroups::None, SkinGroups::None, SkinGroups::Structures)
+				&& ReblockAfterShortSessions(eos_id, connection, info.platform))
+				unblocked = Without(unblocked, SkinGroups::Structures);
+			info.allowed = listed | unblocked;
+			if (info.hidden != SkinGroups::None)
+				Log::GetLog()->info("{}: {} (connection platform {}) gets no {}", info.opted_in ? "/hideskins" : "TreatAsConsolePlayers", eos_id,
+					ConnectionPlatformLabel(info.platform), info.hidden == SkinGroups::All ? "skins" : GroupsText(info.hidden));
+			if (Without(listed, info.hidden) != SkinGroups::None)
+				Log::GetLog()->info("AllowSkinsForPlayers: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform),
+					GroupsText(Without(listed, info.hidden)));
+			if (unblocked != SkinGroups::None)
+				Log::GetLog()->info("/showskins: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform), GroupsText(unblocked));
 		}
 		g_connection_info.Store(key, info);
 		return info;
@@ -1984,8 +2215,10 @@ namespace
 
 	std::string ConnectionLabel(const ConnectionInfo& info)
 	{
-		return info.test_console ? ConnectionPlatformLabel(info.platform) + (info.opted_in ? " as console (opt-in)" : " as console (test)")
-			: ConnectionPlatformLabel(info.platform);
+		const std::string platform = ConnectionPlatformLabel(info.platform);
+		if (info.hidden == SkinGroups::None)
+			return platform;
+		return info.opted_in ? platform + " (/hideskins " + GroupsWord(info.hidden) + ")" : platform + " as console (test)";
 	}
 }
 
@@ -2005,7 +2238,7 @@ void Hook_AShooterPlayerController_ClientAddActorItem(AShooterPlayerController* 
 			{
 				const ConnectionInfo viewer_info = InfoFor(connection);
 				viewer = ConnectionLabel(viewer_info);
-				console = g_platform_blocks.IsBlocked(viewer_info.platform, viewer_info.test_console);
+				console = g_platform_blocks.IsBlocked(viewer_info.platform, viewer_info.hidden, viewer_info.allowed, SkinGroups::Items);
 			}
 			const long long net_mod_id = NetModSkinId(&info);
 			if (console && (info.ItemSkinTemplateField().uClass != nullptr || net_mod_id != 0))
@@ -2052,7 +2285,7 @@ void Hook_UPrimalInventoryComponent_ServerRequestItems(UPrimalInventoryComponent
 			if (connection != nullptr)
 			{
 				const ConnectionInfo info = InfoFor(connection);
-				console = g_platform_blocks.IsBlocked(info.platform, info.test_console);
+				console = g_platform_blocks.IsBlocked(info.platform, info.hidden, info.allowed, SkinGroups::Items);
 			}
 		}
 	}
@@ -2231,7 +2464,7 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 						ConnectionInfo viewer_info;
 						if (connection != nullptr)
 							viewer_info = InfoFor(connection);
-						if (g_platform_blocks.IsBlocked(viewer_info.platform, viewer_info.test_console))
+						if (g_platform_blocks.IsBlocked(viewer_info.platform, viewer_info.hidden, viewer_info.allowed, SkinGroups::Items))
 						{
 							skin_state.actor = GetWeakReference(actor);
 							skin_state.weapon = true;
@@ -2265,7 +2498,7 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 					UNetConnection* connection = ReadAt<UNetConnection*>(channel, g_off_channel_connection);
 					if (connection != nullptr)
 						info = InfoFor(connection);
-					const bool is_console = g_platform_blocks.IsBlocked(info.platform, info.test_console);
+					const bool is_console = g_platform_blocks.IsBlocked(info.platform, info.hidden, info.allowed, SkinGroups::Structures);
 					bool defer = false;
 					if (!is_console && g_settings.pc_structure_skins_delay_seconds > 0 && connection != nullptr)
 					{
@@ -2322,7 +2555,7 @@ void Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate(void* driver, UActor
 		&& IsSkinMulticast(function))
 	{
 		const ConnectionInfo info = InfoFor(connection);
-		if (g_platform_blocks.IsBlocked(info.platform, info.test_console))
+		if (g_platform_blocks.IsBlocked(info.platform, info.hidden, info.allowed, SkinGroups::Structures))
 		{
 			++g_counters.skin_rpc_withheld;
 			if (g_budget.Take())
@@ -2485,6 +2718,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	AddBoth<&RunRestore>(kRestoreCommand);
 	AddBoth<&RunStatus>(kStatusCommand);
 	AddBoth<&RunStripTribe>(kStripTribeCommand);
+	AddBoth<&RunResetPlayer>(kResetPlayerCommand);
 	LoadPreferences();
 	{
 		auto& chat = g_registrations->chat;   // the guards remember exactly what was added
@@ -2531,6 +2765,10 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	g_scope_team = 0;
 	g_scope_requester.clear();
 	g_scope_admin = false;
+	SaveChoicesTick();   // a choice changed in the last second; queued database jobs still run before the worker stops
+	g_watched_sessions.clear();
+	g_short_sessions.Clear();
+	g_notices.clear();
 	StopPreferenceDb();
 
 	g_registrations.reset();   // disables the always-installed hooks that installed

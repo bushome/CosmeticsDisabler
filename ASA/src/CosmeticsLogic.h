@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -27,6 +29,274 @@ namespace CosmeticsLogic
 		std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 		return text;
 	}
+
+	// ------------------------------------------------------------------------------------------
+	// Skin groups per player
+	// ------------------------------------------------------------------------------------------
+
+	// What a player can hide or keep separately. Items = armor, weapon and outfit skins.
+	enum class SkinGroups : unsigned char { None = 0, Structures = 1, Items = 2, All = 3 };
+
+	constexpr SkinGroups operator|(SkinGroups a, SkinGroups b)
+	{
+		return static_cast<SkinGroups>(static_cast<unsigned char>(a) | static_cast<unsigned char>(b));
+	}
+	constexpr SkinGroups Without(SkinGroups from, SkinGroups removed)
+	{
+		return static_cast<SkinGroups>(static_cast<unsigned char>(from) & ~static_cast<unsigned char>(removed));
+	}
+	constexpr SkinGroups Common(SkinGroups a, SkinGroups b)
+	{
+		return static_cast<SkinGroups>(static_cast<unsigned char>(a) & static_cast<unsigned char>(b));
+	}
+	constexpr bool Overlaps(SkinGroups a, SkinGroups b) { return Common(a, b) != SkinGroups::None; }
+
+	// The word used in chat, in the lists and in the database.
+	inline const char* GroupsWord(SkinGroups groups)
+	{
+		switch (groups)
+		{
+		case SkinGroups::Structures: return "structures";
+		case SkinGroups::Items: return "items";
+		case SkinGroups::All: return "all";
+		default: return "none";
+		}
+	}
+
+	// For messages to players.
+	inline const char* GroupsText(SkinGroups groups)
+	{
+		switch (groups)
+		{
+		case SkinGroups::Structures: return "structure skins";
+		case SkinGroups::Items: return "armor, weapon and outfit skins";
+		case SkinGroups::All: return "all skins";
+		default: return "no skins";
+		}
+	}
+
+	// "structures", "items" or "all", any case. Nothing for any other word.
+	inline std::optional<SkinGroups> GroupsFromWord(const std::string& word)
+	{
+		const std::string lower = ToLower(word);
+		if (lower == "all")
+			return SkinGroups::All;
+		if (lower == "structures" || lower == "structure")
+			return SkinGroups::Structures;
+		if (lower == "items" || lower == "item")
+			return SkinGroups::Items;
+		return std::nullopt;
+	}
+
+	// What a player will see, for messages that start with "After you relog, ".
+	inline const char* OutcomeText(SkinGroups hidden)
+	{
+		switch (hidden)
+		{
+		case SkinGroups::Structures: return "structure skins are hidden; armor, weapon and outfit skins show";
+		case SkinGroups::Items: return "armor, weapon and outfit skins are hidden; structure skins show";
+		case SkinGroups::All: return "all skins are hidden";
+		default: return "all skins show";
+		}
+	}
+
+	inline bool IsValidPlayerId(const std::string& id)
+	{
+		return !id.empty() && id.size() <= 64 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) != 0; });
+	}
+
+	// A value per player, by EOS ID (stored lower case). A default value means the player is not in the list.
+	template <class Value>
+	class PlayerMap
+	{
+	public:
+		Value Get(const std::string& eos_id) const
+		{
+			const auto found = players_.find(ToLower(eos_id));
+			return found != players_.end() ? found->second : Value{};
+		}
+		// Returns true when the list changed.
+		bool Set(const std::string& eos_id, const Value& value)
+		{
+			if (!IsValidPlayerId(eos_id) || Get(eos_id) == value)
+				return false;
+			if (value == Value{})
+				players_.erase(ToLower(eos_id));
+			else
+				players_[ToLower(eos_id)] = value;
+			return true;
+		}
+		size_t Size() const { return players_.size(); }
+		bool Empty() const { return players_.empty(); }
+		void Clear() { players_.clear(); }
+		auto begin() const { return players_.begin(); }
+		auto end() const { return players_.end(); }
+
+	private:
+		std::map<std::string, Value> players_;
+	};
+
+	// AllowSkinsForPlayers
+	using PlayerGroups = PlayerMap<SkinGroups>;
+
+	// Adds one entry: "<id>" (all skins), "<id> structures" or "<id> items". An ID listed twice gets both groups.
+	// Returns false when the entry is not valid.
+	inline bool AddPlayerGroups(PlayerGroups& players, const std::string& entry)
+	{
+		std::istringstream words(entry);
+		std::string id, word, extra;
+		words >> id >> word >> extra;
+		const auto groups = word.empty() ? std::optional<SkinGroups>(SkinGroups::All) : GroupsFromWord(word);
+		if (!IsValidPlayerId(id) || !groups || !extra.empty())
+			return false;
+		players.Set(id, players.Get(id) | *groups);
+		return true;
+	}
+
+	// ------------------------------------------------------------------------------------------
+	// Player choices (/hideskins, /showskins)
+	// ------------------------------------------------------------------------------------------
+
+	// hide: hidden whatever the platform. show: turned back on although the platform is blocked (counts only as far as
+	// PlayersMayUnblock allows). A group is never in both.
+	struct SkinChoice
+	{
+		SkinGroups hide = SkinGroups::None;
+		SkinGroups show = SkinGroups::None;
+		bool operator==(const SkinChoice&) const = default;
+	};
+	using PlayerChoices = PlayerMap<SkinChoice>;
+
+	constexpr SkinChoice kHideAll{ SkinGroups::All, SkinGroups::None };
+
+	// How a choice is stored: "hide", "show items", "hide structures, show items", ...
+	inline std::string ChoiceText(const SkinChoice& choice)
+	{
+		std::string out;
+		const auto add = [&out](const char* verb, SkinGroups groups)
+		{
+			if (groups == SkinGroups::None)
+				return;
+			out += (out.empty() ? "" : ", ") + std::string(verb);
+			if (groups != SkinGroups::All)
+				out += std::string(" ") + GroupsWord(groups);
+		};
+		add("hide", choice.hide);
+		add("show", choice.show);
+		return out;
+	}
+
+	inline std::optional<SkinChoice> ChoiceFromText(const std::string& text)
+	{
+		SkinChoice out;
+		std::istringstream parts(text);
+		std::string part;
+		while (std::getline(parts, part, ','))
+		{
+			std::istringstream words(part);
+			std::string verb, word, extra;
+			words >> verb >> word >> extra;
+			const auto groups = word.empty() ? std::optional<SkinGroups>(SkinGroups::All) : GroupsFromWord(word);
+			if (!groups || !extra.empty() || (verb != "hide" && verb != "show"))
+				return std::nullopt;
+			SkinGroups& target = verb == "hide" ? out.hide : out.show;
+			target = target | *groups;
+		}
+		if (out == SkinChoice{} || Overlaps(out.hide, out.show))
+			return std::nullopt;
+		return out;
+	}
+
+	// The choices file. "Hide all" is written as the plain ID, as before 1.4.
+	inline nlohmann::json ChoicesToJson(const PlayerChoices& choices)
+	{
+		nlohmann::json list = nlohmann::json::array();
+		for (const auto& [id, choice] : choices)
+			list.push_back(choice == kHideAll ? id : id + " " + ChoiceText(choice));
+		return nlohmann::json{ {"HiddenSkinsPlayers", list} };
+	}
+
+	// Bad entries are skipped; a file that is not the expected shape throws.
+	inline PlayerChoices ChoicesFromJson(const nlohmann::json& root)
+	{
+		if (!root.is_object() || !root.contains("HiddenSkinsPlayers") || !root.at("HiddenSkinsPlayers").is_array())
+			throw std::runtime_error("expected {\"HiddenSkinsPlayers\": [ ... ]}");
+		PlayerChoices out;
+		for (const auto& item : root.at("HiddenSkinsPlayers"))
+		{
+			if (!item.is_string())
+				continue;
+			const std::string entry = item.get<std::string>();
+			const size_t space = entry.find(' ');
+			const auto choice = space == std::string::npos ? std::optional<SkinChoice>(kHideAll) : ChoiceFromText(entry.substr(space + 1));
+			if (choice)
+				out.Set(entry.substr(0, space), *choice);
+		}
+		return out;
+	}
+
+	// /hideskins sets what is hidden and takes those groups out of what was turned on.
+	inline SkinChoice ApplyHide(const SkinChoice& before, SkinGroups groups)
+	{
+		return { groups, Without(before.show, groups) };
+	}
+
+	// /showskins takes the groups out of what is hidden. Groups blocked on the player's platform are turned on as far as the
+	// operator allows it; `refused` gets the rest.
+	inline SkinChoice ApplyShow(const SkinChoice& before, SkinGroups groups, SkinGroups blocked, SkinGroups may_unblock, SkinGroups& refused)
+	{
+		const SkinGroups wanted = Common(groups, blocked);
+		refused = Without(wanted, may_unblock);
+		return { Without(before.hide, groups), before.show | Common(wanted, may_unblock) };
+	}
+
+	// Finds players who keep dropping out shortly after joining, which is what a crash at a skinned base looks like. The
+	// server cannot tell a crash from quitting, so it takes several short sessions, each followed quickly by the next join.
+	class ShortSessionGuard
+	{
+	public:
+		static constexpr int kSessionsInARow = 2;
+		static constexpr long long kRejoinWindowSeconds = 15 * 60;   // a console needs a few minutes to start the game again
+
+		// A new connection. True when the last kSessionsInARow sessions were all short; the count then starts again.
+		bool Join(const std::string& id, long long now, long long limit_seconds)
+		{
+			const auto found = sessions_.find(id);
+			int in_a_row = 0;
+			if (found != sessions_.end())
+			{
+				const Session& last = found->second;
+				if (last.last_heard - last.start <= limit_seconds && now - last.last_heard <= kRejoinWindowSeconds)
+					in_a_row = last.short_in_a_row + 1;
+			}
+			const bool tripped = in_a_row >= kSessionsInARow;
+			sessions_[id] = Session{ now, now, tripped ? 0 : in_a_row };
+			return tripped;
+		}
+		// The client was heard from.
+		void Heard(const std::string& id, long long now)
+		{
+			const auto found = sessions_.find(id);
+			if (found != sessions_.end())
+				found->second.last_heard = now;
+		}
+		void Forget(const std::string& id) { sessions_.erase(id); }
+		void Prune(long long now)
+		{
+			std::erase_if(sessions_, [now](const auto& entry) { return now - entry.second.last_heard > kRejoinWindowSeconds; });
+		}
+		size_t Size() const { return sessions_.size(); }
+		void Clear() { sessions_.clear(); }
+
+	private:
+		struct Session
+		{
+			long long start = 0;
+			long long last_heard = 0;
+			int short_in_a_row = 0;
+		};
+		std::map<std::string, Session> sessions_;
+	};
 
 	// ------------------------------------------------------------------------------------------
 	// Settings
@@ -60,6 +330,7 @@ namespace CosmeticsLogic
 		bool unequip_skin_items_for_consoles = true;  // EXPERIMENTAL: equipped skin items (bIsItemSkin) are sent to console viewers as not equipped
 		std::vector<int> block_skins_for_platforms = {3, 4, 5}; // connection platform values that get no skins (3 Series X, 4 Series S, 5 PS5)
 		bool block_skins_for_unknown_platforms = true;          // platform values that are not 1, 3, 4 or 5 (2, 6, others, unread) get no skins either
+		PlayerGroups allow_skins_for_players;  // players who keep all or some skins on a blocked platform
 		std::vector<std::string> treat_as_console_players; // testing: EOS IDs whose connection counts as a console
 		int summary_interval_seconds = 30;       // how often the Status counters and the per-event log limit reset
 		int max_detail_lines_per_summary = 50;   // cap on per-event log lines (blocked applies, blanked items, item strips) per interval
@@ -82,6 +353,8 @@ namespace CosmeticsLogic
 
 		// Player chat commands (off unless enabled). Command names include the slash, as typed in chat.
 		bool enable_player_hide_commands = false; // players opt themselves in and out of console-style skin hiding
+		SkinGroups players_may_unblock = SkinGroups::None;   // what /showskins may turn back on for a player on a blocked platform
+		int auto_reblock_seconds = 180;          // a session shorter than this counts as short; two in a row block structure skins again (0 = off)
 		std::string hide_skins_command = "/hideskins";
 		std::string show_skins_command = "/showskins";
 		bool enable_player_strip = false;        // a player strips the skins of their own tribe's structures (report, then confirm)
@@ -120,6 +393,12 @@ namespace CosmeticsLogic
 		{
 			return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(),
 				[](unsigned char a, unsigned char b) { return a == b || std::tolower(a) == std::tolower(b); });
+		}
+
+		// An EOS ID as the game reports it: 32 hexadecimal digits.
+		inline bool IsEosId(const std::string& id)
+		{
+			return id.size() == 32 && std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 		}
 
 		inline bool ReadBool(const nlohmann::json& root, const char* key, bool fallback)
@@ -243,6 +522,16 @@ namespace CosmeticsLogic
 		s.enable_player_hide_commands = detail::ReadBool(root, "EnablePlayerHideCommands", s.enable_player_hide_commands);
 		s.enable_player_strip = detail::ReadBool(root, "EnablePlayerStrip", s.enable_player_strip);
 		s.player_strip_cooldown_minutes = detail::ReadInt(root, "PlayerStripCooldown_Minutes", s.player_strip_cooldown_minutes, 0, 1440);
+		if (root.contains("PlayersMayUnblock"))
+		{
+			const auto& value = root.at("PlayersMayUnblock");
+			const std::string word = value.is_string() ? ToLower(value.get<std::string>()) : std::string();
+			const auto groups = word == "none" ? std::optional<SkinGroups>(SkinGroups::None) : GroupsFromWord(word);
+			if (!groups)
+				throw std::runtime_error("PlayersMayUnblock must be \"None\", \"Items\", \"Structures\" or \"All\"");
+			s.players_may_unblock = *groups;
+		}
+		s.auto_reblock_seconds = detail::ReadInt(root, "AutoReblock_Seconds", s.auto_reblock_seconds, 0, 900);
 		detail::ReadCommand(root, "HideSkinsCommand", s.hide_skins_command);
 		detail::ReadCommand(root, "ShowSkinsCommand", s.show_skins_command);
 		detail::ReadCommand(root, "StripSkinsCommand", s.strip_skins_command);
@@ -283,6 +572,24 @@ namespace CosmeticsLogic
 			if (text != "All" && text != "CustomOnly")
 				throw std::runtime_error("StripMode must be \"All\" or \"CustomOnly\"");
 			s.strip_mode = text;
+		}
+
+		if (root.contains("AllowSkinsForPlayers"))
+		{
+			const auto& list = root.at("AllowSkinsForPlayers");
+			if (!list.is_array())
+				throw std::runtime_error("AllowSkinsForPlayers must be a list of EOS IDs");
+			for (const auto& item : list)
+			{
+				if (!item.is_string())
+					throw std::runtime_error("AllowSkinsForPlayers must be a list of EOS IDs in quotes");
+				const std::string entry = item.get<std::string>();
+				if (entry.empty())
+					continue;
+				if (!detail::IsEosId(entry.substr(0, entry.find(' '))) || !AddPlayerGroups(s.allow_skins_for_players, entry))
+					throw std::runtime_error("AllowSkinsForPlayers: \"" + entry
+						+ "\" must be an EOS ID (32 characters, 0-9 and a-f), alone or followed by structures or items");
+			}
 		}
 
 		if (root.contains("TreatAsConsolePlayers"))
@@ -612,76 +919,25 @@ namespace CosmeticsLogic
 		return false;
 	}
 
-	// Players who chose /hideskins: handled as console players, like TreatAsConsolePlayers, but kept by the plugin in a
-	// small file next to the config and changed by the player. EOS IDs are stored lower case.
-	class OptInList
+	// What is hidden from this player whatever their platform: everything for TreatAsConsolePlayers, else their own choice.
+	inline SkinGroups HiddenGroups(const Settings& s, const PlayerChoices& choices, const std::string& eos_id)
 	{
-	public:
-		bool Contains(const std::string& eos_id) const
-		{
-			return !eos_id.empty() && std::find(ids_.begin(), ids_.end(), ToLower(eos_id)) != ids_.end();
-		}
-		// Returns true when the list changed.
-		bool Add(const std::string& eos_id)
-		{
-			if (!IsValidId(eos_id) || Contains(eos_id))
-				return false;
-			ids_.push_back(ToLower(eos_id));
-			return true;
-		}
-		bool Remove(const std::string& eos_id)
-		{
-			const auto found = std::find(ids_.begin(), ids_.end(), ToLower(eos_id));
-			if (found == ids_.end())
-				return false;
-			ids_.erase(found);
-			return true;
-		}
-		size_t Size() const { return ids_.size(); }
-		bool Empty() const { return ids_.empty(); }
-		void Clear() { ids_.clear(); }
-
-		nlohmann::json ToJson() const
-		{
-			nlohmann::json list = nlohmann::json::array();
-			for (const std::string& id : ids_)
-				list.push_back(id);
-			return nlohmann::json{ {"HiddenSkinsPlayers", list} };
-		}
-		// Bad entries are skipped; a file that is not the expected shape throws.
-		static OptInList FromJson(const nlohmann::json& root)
-		{
-			if (!root.is_object() || !root.contains("HiddenSkinsPlayers") || !root.at("HiddenSkinsPlayers").is_array())
-				throw std::runtime_error("expected {\"HiddenSkinsPlayers\": [ ... ]}");
-			OptInList out;
-			for (const auto& item : root.at("HiddenSkinsPlayers"))
-				if (item.is_string())
-					out.Add(item.get<std::string>());
-			return out;
-		}
-		static bool IsValidId(const std::string& id)
-		{
-			if (id.empty() || id.size() > 64)
-				return false;
-			for (unsigned char c : id)
-				if (!std::isalnum(c))
-					return false;
-			return true;
-		}
-
-	private:
-		std::vector<std::string> ids_;
-	};
-
-	inline bool IsTreatedAsConsole(const Settings& s, const OptInList& opted_in, const std::string& eos_id)
-	{
-		return IsTreatedAsConsole(s, eos_id) || (s.enable_player_hide_commands && opted_in.Contains(eos_id));
+		if (IsTreatedAsConsole(s, eos_id))
+			return SkinGroups::All;
+		return s.enable_player_hide_commands ? choices.Get(eos_id).hide : SkinGroups::None;
 	}
 
-	// The hide commands only change anything when the plugin blanks skins for console viewers at all.
-	inline bool ConsoleBlockingOn(const Settings& s)
+	// What this player turned back on with /showskins, as far as the operator allows it now.
+	inline SkinGroups UnblockedGroups(const Settings& s, const PlayerChoices& choices, const std::string& eos_id)
 	{
-		return s.block_structure_skins_for_consoles || s.block_item_skins_for_consoles;
+		return s.enable_player_hide_commands ? Common(choices.Get(eos_id).show, s.players_may_unblock) : SkinGroups::None;
+	}
+
+	// Hiding a group only changes something when the plugin blanks that group for console viewers.
+	inline bool ConsoleBlockingOn(const Settings& s, SkinGroups groups)
+	{
+		return (s.block_structure_skins_for_consoles && Overlaps(groups, SkinGroups::Structures))
+			|| (s.block_item_skins_for_consoles && Overlaps(groups, SkinGroups::Items));
 	}
 
 	// Player strip: only structures of the caller's own team, and only a real player or tribe team.
@@ -726,7 +982,7 @@ namespace CosmeticsLogic
 		return "strip-tribe" + std::to_string(team) + "-" + std::to_string(epoch_seconds) + ".jsonl";
 	}
 
-	// SQL for the shared preference table. Table names pass IsValidSqlName and EOS IDs pass OptInList::IsValidId
+	// SQL for the shared preference table. Table names pass IsValidSqlName and EOS IDs pass IsValidPlayerId
 	// (letters and digits), so the text needs no escaping; the builders refuse anything else.
 	inline std::string SqlCreatePreferenceTable(const std::string& table)
 	{
@@ -735,29 +991,51 @@ namespace CosmeticsLogic
 		return "CREATE TABLE IF NOT EXISTS `" + table + "` ("
 			"`eos_id` VARCHAR(64) NOT NULL PRIMARY KEY, "
 			"`changed_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, "
-			"`changed_on` VARCHAR(64) NOT NULL DEFAULT ''"
+			"`changed_on` VARCHAR(64) NOT NULL DEFAULT '', "
+			"`choice` VARCHAR(40) NOT NULL DEFAULT 'hide'"
 			") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 	}
 
-	inline std::string SqlSelectPreferences(const std::string& table)
+	// Tables made before 1.4 have no `choice` column; every row in them means "hide all skins".
+	inline std::string SqlAddChoiceColumn(const std::string& table)
 	{
 		if (!IsValidSqlName(table))
 			throw std::runtime_error("bad table name");
-		return "SELECT `eos_id` FROM `" + table + "`";
+		return "ALTER TABLE `" + table + "` ADD COLUMN `choice` VARCHAR(40) NOT NULL DEFAULT 'hide'";
 	}
 
-	inline std::string SqlSetPreference(const std::string& table, const std::string& eos_id, bool hide, const std::string& server)
+	inline std::string SqlSelectPreferences(const std::string& table, bool has_choice_column)
 	{
-		if (!IsValidSqlName(table) || !OptInList::IsValidId(eos_id))
+		if (!IsValidSqlName(table))
+			throw std::runtime_error("bad table name");
+		return std::string("SELECT `eos_id`") + (has_choice_column ? ", `choice`" : "") + " FROM `" + table + "`";
+	}
+
+	// Without the `choice` column a row can only mean "hide all skins".
+	inline bool CanStoreChoice(const SkinChoice& choice, bool has_choice_column)
+	{
+		return has_choice_column || choice == SkinChoice{} || choice == kHideAll;
+	}
+
+	// An empty choice deletes the row.
+	inline std::string SqlSetPreference(const std::string& table, const std::string& eos_id, const SkinChoice& choice, const std::string& server,
+		bool has_choice_column)
+	{
+		if (!IsValidSqlName(table) || !IsValidPlayerId(eos_id))
 			throw std::runtime_error("bad table name or EOS ID");
+		if (!CanStoreChoice(choice, has_choice_column))
+			throw std::runtime_error("the table can only store \"hide all skins\"");
+		if (choice == SkinChoice{})
+			return "DELETE FROM `" + table + "` WHERE `eos_id` = '" + ToLower(eos_id) + "'";
 		std::string where;   // server label: keep letters, digits, - and _ only
 		for (unsigned char c : server.substr(0, 64))
 			if (std::isalnum(c) || c == '-' || c == '_')
 				where.push_back(static_cast<char>(c));
-		if (hide)
-			return "INSERT INTO `" + table + "` (`eos_id`, `changed_on`) VALUES ('" + ToLower(eos_id) + "', '" + where
-				+ "') ON DUPLICATE KEY UPDATE `changed_at` = CURRENT_TIMESTAMP, `changed_on` = VALUES(`changed_on`)";
-		return "DELETE FROM `" + table + "` WHERE `eos_id` = '" + ToLower(eos_id) + "'";
+		const std::string column = has_choice_column ? ", `choice`" : "";
+		const std::string value = has_choice_column ? ", '" + ChoiceText(choice) + "'" : "";
+		const std::string update = has_choice_column ? ", `choice` = VALUES(`choice`)" : "";
+		return "INSERT INTO `" + table + "` (`eos_id`, `changed_on`" + column + ") VALUES ('" + ToLower(eos_id) + "', '" + where + "'" + value
+			+ ") ON DUPLICATE KEY UPDATE `changed_at` = CURRENT_TIMESTAMP, `changed_on` = VALUES(`changed_on`)" + update;
 	}
 
 	// True when a connection gets no skins. A player in TreatAsConsolePlayers / opted in with /hideskins is always blocked.
@@ -788,10 +1066,15 @@ namespace CosmeticsLogic
 					blocked_[index] = IsBlockedPlatform(settings, static_cast<int>(index), false);
 			}
 
-			bool IsBlocked(int platform, bool treated_as_console) const
+			// TreatAsConsolePlayers and /hideskins come first, then AllowSkinsForPlayers, then the platform.
+			bool IsBlocked(int platform, SkinGroups hidden, SkinGroups allowed, SkinGroups group) const
 			{
+				if (Overlaps(hidden, group))
+					return true;
+				if (Overlaps(allowed, group))
+					return false;
 				const auto index = static_cast<unsigned int>(platform);
-				return treated_as_console || (index < blocked_.size() ? blocked_[index] : block_unknown_);
+				return index < blocked_.size() ? blocked_[index] : block_unknown_;
 			}
 
 		private:

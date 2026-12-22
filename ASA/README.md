@@ -76,6 +76,7 @@ Things to know:
 | `CosmeticsDisabler.Strip confirm` | strips structure skins. Needs `EnableStrip: true` and a finished dry run since the server started. Each batch is written by the file worker before the game thread applies it. Backups are in `ArkApi/Plugins/CosmeticsDisabler/backups/strip-<time>.jsonl`. The structures themselves stay |
 | `CosmeticsDisabler.Restore [file]` | puts the skins from a backup file back (any `strip-*.jsonl`, including player and tribe strips); without a file it lists backups. Needs `EnableStrip: true`. Structures that have a skin again, or no longer exist, are skipped |
 | `CosmeticsDisabler.StripTribe <tribe id> [confirm]` | without `confirm`: **report** of how many of that tribe's structures on this map have a skin (changes nothing). With `confirm` (within 10 minutes of a report that found skins; needs `EnableStrip`): removes every skin from that tribe's structures, the structures stay. Backup `backups/strip-tribe<id>-<time>.jsonl`, undo with `Restore`. No cooldown. From the console the result is also sent to the admin in chat; from RCON it goes to the log |
+| `CosmeticsDisabler.ResetPlayer <EOS ID>` | forgets that player's `/hideskins` and `/showskins` choice, so the server's settings apply again from their next login |
 | `CosmeticsDisabler.Status` | writes the current counters to the log and replies with a one-line summary |
 | `CosmeticsDisabler.Reload` | re-reads `config.json` and logs the applied platform and PC skin delay settings on success |
 
@@ -89,6 +90,7 @@ A command refused because `EnableStrip` is false says so in the reply and writes
 | `BlockStructureSkinsForConsoles` | `true` | blank structure skins (official and mod) on console connections only, and withhold skin-change messages from them; PC viewers keep skins and can still apply them. Hooks `ReplicateActor` and the structure skin multicast. See *Console viewers* below |
 | `BlockSkinsForPlatforms` | `[3, 4, 5]` | connection platform values that get no skins (structures, items, skin-change messages). Measured on real consoles: `1` PC (GeForce Now too), `3` Xbox Series X, `4` Xbox Series S, `5` PS5. Example, Series S only: `[4]`. Listing `1` would hide skins from PC players. Needs `ReadConnectionPlatform` |
 | `BlockSkinsForUnknownPlatforms` | `true` | what happens to a platform value that is not 1, 3, 4 or 5 and is not listed above (2, 6, unset, a new one, or unreadable): `true` = no skins, `false` = skins shown |
+| `AllowSkinsForPlayers` | `[]` | players who keep seeing skins although their platform is blocked. Each entry is an EOS ID, alone for all skins, or followed by `items` (armor, weapon and outfit skins) or `structures`, e.g. `["0123456789abcdef0123456789abcdef items"]`. Applies to that player's view only. `/hideskins` and `TreatAsConsolePlayers` win over it; `FilterItems` and the strips ignore it. An entry that is not a 32-character EOS ID with an optional group is a config error |
 | `UnequipSkinItemsForConsoles` | `true` | skin items worn on a character (outfit pieces from the cosmetics tab, e.g. the Dapper set) are left out of the equipped list while a console viewer's request is built, then put back at once; PC viewers untouched; same `ServerRequestItems` hook; needs `ReadConnectionPlatform` |
 | `PCStructureSkinsDelay_Seconds` | `0` | PC skin delay, 0 = off (0 - 600). Shortens logins at heavily skinned bases: PC players see skinned structures plain for this many seconds after the first skinned structure reaches them, then the skins fill in gradually; structures coming into range later fill in the same way; consoles unaffected. Set it a little above your usual login time. Called `DeferStructureSkins_Seconds` before 0.7 (the old name still works) |
 | `PCStructureSkinsPerSecond` | `50` | structure skins filled in per second per PC player once the delay has passed (1 - 5000). Tracks up to 128 connections and 8,192 unique structures per connection. Overflow uses normal replication. Called `ReleaseStructureSkinsPerSecond` before 0.7 (the old name still works) |
@@ -112,7 +114,9 @@ A command refused because `EnableStrip` is false says so in the reply and writes
 | `StripOnMapLoadDelay_Seconds` | `120` | wait after startup before that automatic strip (10 - 3600) |
 | `StripRepeat_Minutes` | `0` | repeat the automatic strip every N minutes (0 = once); catches cells that stream in later |
 | `EnablePlayerHideCommands` | `false` | players can type `/hideskins` to be handled like a console player and `/showskins` to go back (relog each time); kept by EOS ID in a file or a database (`PlayerPreferenceStorage`); only does something while `BlockItemSkinsForConsoles` or `BlockStructureSkinsForConsoles` is on. Needs a restart to switch on |
-| `HideSkinsCommand`, `ShowSkinsCommand` | `/hideskins`, `/showskins` | chat command names (a slash and up to 30 letters, digits or underscores) |
+| `PlayersMayUnblock` | `None` | what players on a blocked platform may turn back on for themselves with `/showskins`: `None`, `Items` (armor, weapon and outfit skins), `Structures` or `All`. Needs `EnablePlayerHideCommands`. See *Player commands* |
+| `AutoReblock_Seconds` | `180` | for players who turned structure skins on: two sessions in a row shorter than this block them again (0 = off, up to 900). See *Player commands* |
+| `HideSkinsCommand`, `ShowSkinsCommand` | `/hideskins`, `/showskins` | chat command names, followed in chat by nothing (all skins), `structures` or `items` (a slash and up to 30 letters, digits or underscores) |
 | `EnablePlayerStrip` | `false` | any tribe member can report (`/stripskins`) and then strip (`/stripskins confirm`) the skins on their own tribe's structures on this map. Does not need `EnableStrip`. Needs a restart to switch on |
 | `StripSkinsCommand` | `/stripskins` | chat command name |
 | `PlayerStripCooldown_Minutes` | `30` | wait per tribe after a confirmed player strip (0 - 1440) |
@@ -148,11 +152,34 @@ connection details are cached with their engine object identity. A reused addres
 `BlockItemSkinsForConsoles` and
 `BlockStructureSkinsForConsoles` are off, and the command says so.
 
+| Command | Result |
+|---|---|
+| `/hideskins` | hides all skins |
+| `/hideskins structures` | hides structure skins only |
+| `/hideskins items` | hides armor, weapon and outfit skins only |
+| `/showskins` | shows everything again |
+| `/showskins structures`, `/showskins items` | shows that group again and leaves the other as it is |
+
+`/hideskins` replaces what was hidden before, so `/hideskins items` after `/hideskins` leaves only item skins hidden. A group
+can only be hidden while its switch is on (`BlockStructureSkinsForConsoles` or `BlockItemSkinsForConsoles`).
+
+**Players on a blocked platform** can turn skins back on for themselves with `/showskins` as far as `PlayersMayUnblock`
+allows. It is `None` by default. `Items` is the sensible choice for most servers: armor, weapon and outfit skins come back
+while structure skins, which crash consoles at big bases, stay blocked. `/hideskins` blocks them again.
+
+A player who turned structure skins on could get stuck crashing at a skinned base before they can type anything. When two
+sessions in a row end within `AutoReblock_Seconds` of joining, each followed by a new login within 15 minutes, the plugin
+blocks structure skins for that player again before the base is sent, and tells them why once they are in. The time counts
+until the server last heard from the client, not until the connection times out. The server cannot tell a crash from
+quitting, so a player who quits quickly twice can be reset too and has to turn skins on again. Each server counts on its own,
+and a server restart clears the count. An admin can do the same with `CosmeticsDisabler.ResetPlayer <EOS ID>`.
+
 - `PlayerPreferenceStorage: "File"` keeps the list in `ArkApi/Plugins/CosmeticsDisabler/hidden_skins_players.json`
   (written to a temp file and renamed). One server only. `CosmeticsDisabler.Reload` re-reads it.
 - `PlayerPreferenceStorage: "Database"` keeps it in a MariaDB / MySQL table that every server of the cluster points at, so
-  the choice follows the player to every map. The table (`eos_id`, `changed_at`, `changed_on` = the map it was set on) is
-  created on first start; the schema in `Database.Name` must exist and the user needs CREATE once, then SELECT, INSERT,
+  the choice follows the player to every map. The table (`eos_id`, `changed_at`, `changed_on` = the map it was set on, `choice`
+  = for example `hide` or `show items`) is created on first start, and a table from an older version gets the `choice` column
+  added. The schema in `Database.Name` must exist and the user needs CREATE and ALTER once, then SELECT, INSERT,
   UPDATE and DELETE. Each server reads the whole table (only opted-in players are in it) at startup and every
   `DatabaseRefresh_Seconds`; a choice made on another map is picked up by the next read, so a player who switches maps
   within that time may need one more relog. All queries run on a background thread, so the game never waits for the
@@ -162,6 +189,10 @@ connection details are cached with their engine object identity. A reused addres
   - If the database is down, the server keeps the last list it read, logs the error (retrying every
     `DatabaseRefresh_Seconds`) and logs `working again` once it recovers. If the table was never read since startup,
     the commands ask the player to try again in a minute.
+  - If the `choice` column cannot be added (no ALTER right), hiding all skins keeps working, everything else is refused, and
+    the log gives the SQL line to run. The plugin picks the column up at the next read.
+  - Update every server that shares the table. A server with an older version still reads it, but treats every choice as
+    "hide all skins".
 
 **`/stripskins`** (`EnablePlayerStrip`). Any tribe member (or an untribed player, for their own structures) types
 `/stripskins` for a report: how many of their tribe's structures on this map have a skin, custom and official. It changes
@@ -257,6 +288,11 @@ Things to know:
   visible to a player handled as a console. Not yet verified with a real console.
 - Hair, eyebrow and facial hair mod cosmetics are not blanked.
 - A connection whose platform cannot be read is handled as a console.
+- `AllowSkinsForPlayers` lets single players on a blocked platform see skins, for example a console player who asks for
+  it. They download and display those skins again, with the crash risk the blocking is there to avoid. `"<EOS ID> items"`
+  gives them armor, weapon and outfit skins while structure skins, the heavy part, stay hidden. After `Reload`, have the
+  player relog. The log shows `AllowSkinsForPlayers: <EOS ID> ... keeps ...` once per connection. If
+  `PCStructureSkinsDelay_Seconds` is on, their structure skins fill in after the delay, as on PC.
 - A console player who applies a skin sees the item plain. That is intended, not a bug.
 - Official skins that swap the weapon class (for example the Cutlass on a sword) stay visible: there is one weapon actor
   for everyone, so its class cannot differ per viewer. These models ship with the game; nothing is downloaded.
