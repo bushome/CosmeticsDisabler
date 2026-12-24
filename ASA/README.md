@@ -188,7 +188,8 @@ and a server restart clears the count. An admin can do the same with `CosmeticsD
     change is undone and the player is told it could not be saved.
   - If the database is down, the server keeps the last list it read, logs the error (retrying every
     `DatabaseRefresh_Seconds`) and logs `working again` once it recovers. If the table was never read since startup,
-    the commands ask the player to try again in a minute.
+    the commands ask the player to try again in a minute. Once it is read, the choices also count for players who are
+    already online, for everything sent to them from then on; a relog applies them to what they had received before.
   - If the `choice` column cannot be added (no ALTER right), hiding all skins keeps working, everything else is refused, and
     the log gives the SQL line to run. The plugin picks the column up at the next read.
   - Update every server that shares the table. A server with an older version still reads it, but treats every choice as

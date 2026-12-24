@@ -484,6 +484,9 @@ namespace
 				if (!g_db_loaded || fresh.Size() != g_optin.Size())
 					Log::GetLog()->info("Hidden-skins players (database): {}", fresh.Size());
 				g_optin = fresh;
+				// Players who joined before the first read are looked up again, now with their choice.
+				if (!g_db_loaded)
+					g_connection_info.Clear();
 				g_db_loaded = true;
 			});
 		});
