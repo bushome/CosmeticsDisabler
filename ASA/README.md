@@ -175,7 +175,8 @@ quitting, so a player who quits quickly twice can be reset too and has to turn s
 and a server restart clears the count. An admin can do the same with `CosmeticsDisabler.ResetPlayer <EOS ID>`.
 
 - `PlayerPreferenceStorage: "File"` keeps the list in `ArkApi/Plugins/CosmeticsDisabler/hidden_skins_players.json`
-  (written to a temp file and renamed). One server only. `CosmeticsDisabler.Reload` re-reads it.
+  (written to a temp file and renamed). If the file is there but can't be opened, it is never written over: the commands
+  ask the player to try again, and the plugin tries to read it every `DatabaseRefresh_Seconds`. One server only. `CosmeticsDisabler.Reload` re-reads it.
 - `PlayerPreferenceStorage: "Database"` keeps it in a MariaDB / MySQL table that every server of the cluster points at, so
   the choice follows the player to every map. The table (`eos_id`, `changed_at`, `changed_on` = the map it was set on, `choice`
   = for example `hide` or `show items`) is created on first start, and a table from an older version gets the `choice` column

@@ -360,14 +360,30 @@ namespace
 		return AsaApi::Tools::GetCurrentDir() + "/ArkApi/Plugins/" PROJECT_NAME "/hidden_skins_players.json";
 	}
 
-	// A missing file is an empty list; a damaged one is logged and treated as empty (nothing is overwritten until a player
-	// changes the list, and the damaged file is kept as .bad first).
+	long long g_next_optin_try = 0;
+	bool g_optin_unreadable = false;   // the choices file is there but could not be read; nothing is saved over it
+
+	// A missing file is an empty list. A damaged one is logged, kept as .bad and treated as empty. One that is there but
+	// cannot be opened (or put aside) is left alone: the list in memory stays, and reading it is tried again (DbTick).
 	void LoadOptIn()
 	{
-		g_optin.Clear();
+		const bool was_unreadable = std::exchange(g_optin_unreadable, false);
+		std::error_code ec;
 		std::ifstream file(OptInPath());
 		if (!file.is_open())
+		{
+			const bool there = std::filesystem::exists(OptInPath(), ec);
+			if (!there && !ec)
+			{
+				g_optin.Clear();
+				return;
+			}
+			g_optin_unreadable = true;
+			if (!was_unreadable)
+				Log::GetLog()->error("{} is there but cannot be opened; choices cannot be changed until it can (retrying every {} s)", OptInPath(),
+					g_settings.database_refresh_seconds);
 			return;
+		}
 		try
 		{
 			g_optin = ChoicesFromJson(nlohmann::json::parse(file, nullptr, true, true));
@@ -375,15 +391,21 @@ namespace
 		}
 		catch (const std::exception& e)
 		{
-			Log::GetLog()->error("{} is not readable ({}); starting with an empty list", OptInPath(), e.what());
 			file.close();
-			std::error_code ec;
 			std::filesystem::rename(OptInPath(), OptInPath() + ".bad", ec);
+			g_optin_unreadable = static_cast<bool>(ec);
+			if (!g_optin_unreadable)
+				g_optin.Clear();
+			if (!was_unreadable || !g_optin_unreadable)
+				Log::GetLog()->error("{} is not readable ({}); {}", OptInPath(), e.what(),
+					g_optin_unreadable ? "it could not be kept as .bad either, so choices cannot be changed" : "kept as .bad, starting with an empty list");
 		}
 	}
 
 	bool SaveOptIn()
 	{
+		if (g_optin_unreadable)
+			return false;
 		std::error_code ec;
 		std::filesystem::create_directories(std::filesystem::path(OptInPath()).parent_path(), ec);
 		const std::string temp = OptInPath() + ".tmp";
@@ -539,14 +561,21 @@ namespace
 	{
 		if (PreferencesInDatabase())
 		{
+			g_optin_unreadable = false;
 			StartPreferenceDb();
 			return;
 		}
 		StopPreferenceDb();
+		g_next_optin_try = g_clock + g_settings.database_refresh_seconds;
 		LoadOptIn();
 	}
 
 	// A choice changed without the player asking (automatic block, ResetPlayer): memory first, storage on the next tick.
+	bool ChoicesReadable()
+	{
+		return PreferencesInDatabase() ? g_db_loaded : !g_optin_unreadable;
+	}
+
 	void SetChoiceLater(const std::string& eos_id, const SkinChoice& choice)
 	{
 		if (!g_optin.Set(eos_id, choice))
@@ -605,6 +634,13 @@ namespace
 
 	void DbTick()
 	{
+		if (g_optin_unreadable && g_clock >= g_next_optin_try)
+		{
+			g_next_optin_try = g_clock + g_settings.database_refresh_seconds;
+			LoadOptIn();
+			if (!g_optin_unreadable)
+				g_connection_info.Clear();   // everyone online is looked up again, now with their choice
+		}
 		g_db_results.Drain();
 		SaveChoicesTick();
 		if (g_db && g_clock >= g_next_db_refresh)
@@ -1556,7 +1592,7 @@ namespace
 		if (!IsValidPlayerId(eos_id))
 			return Tell(pc, "Could not read your player ID. Try again in a moment.");
 
-		if (PreferencesInDatabase() && !g_db_loaded)
+		if (!ChoicesReadable())
 			return Tell(pc, "Your saved choice cannot be reached right now. Try again in a minute.");
 
 		const SkinGroups may_unblock = g_settings.players_may_unblock;
@@ -1631,7 +1667,7 @@ namespace
 			return std::string("CosmeticsDisabler: use ") + kResetPlayerCommand + " <EOS ID> (32 characters, 0-9 and a-f)";
 		if (!g_settings.enable_player_hide_commands)
 			return "CosmeticsDisabler: the player commands are off (EnablePlayerHideCommands), so there are no choices in use";
-		if (PreferencesInDatabase() && !g_db_loaded)
+		if (!ChoicesReadable())
 			return "CosmeticsDisabler: the saved choices cannot be reached right now, try again in a minute";
 		const SkinChoice before = g_optin.Get(eos_id);
 		if (before == SkinChoice{})
@@ -2554,19 +2590,22 @@ bool IsSkinMulticast(UObject* function)
 void Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate(void* driver, UActorChannel* channel, void* class_cache, void* field_cache, UObject* target,
 	UNetConnection* connection, UObject* function, void* parms, void* out_parms, void* stack, bool is_server, int send_policy, unsigned int& flags)
 {
-	if (OnGameThread() && g_alive && g_settings.block_structure_skins_for_consoles && function != nullptr && connection != nullptr
-		&& IsSkinMulticast(function))
-	{
-		const ConnectionInfo info = InfoFor(connection);
-		if (g_platform_blocks.IsBlocked(info.platform, info.hidden, info.allowed, SkinGroups::Structures))
+	const bool withhold = PluginGuards::Guarded("skin multicast", [&]
 		{
+			if (!OnGameThread() || !g_alive || !g_settings.block_structure_skins_for_consoles || function == nullptr || connection == nullptr
+				|| !IsSkinMulticast(function))
+				return false;
+			const ConnectionInfo info = InfoFor(connection);
+			if (!g_platform_blocks.IsBlocked(info.platform, info.hidden, info.allowed, SkinGroups::Structures))
+				return false;
 			++g_counters.skin_rpc_withheld;
 			if (g_budget.Take())
 				Log::GetLog()->info("skin multicast {} withheld from {} on {}", function->NameField().ToString().ToString(), ConnectionLabel(info),
 					ClassNameOfObject(target));
-			return;
-		}
-	}
+			return true;
+		}, [] { return false; });
+	if (withhold)
+		return;
 	UNetDriver_ProcessRemoteFunctionForChannelPrivate_original(driver, channel, class_cache, field_cache, target, connection, function, parms, out_parms, stack,
 		is_server, send_policy, flags);
 }
