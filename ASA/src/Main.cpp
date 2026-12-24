@@ -94,7 +94,7 @@ namespace
 	const char* const kHookUseItemOntoItem = "UPrimalItem.UseItemOntoItem(UPrimalItem*,int,AShooterPlayerController*)";
 	const char* const kHookLoadedFromSave = "UPrimalItem.InventoryLoadedFromSaveGame()";
 	const char* const kLevelActorsField = "ULevel.Actors2";
-	constexpr const char* kPluginVersion = "0.7.0";
+	constexpr const char* kPluginVersion = "1.4";
 	const char* const kReplicatedSkinClassField = "APrimalStructure.ReplicatedStructureMySkinClass";
 	const char* const kLocalSkinClassField = "APrimalStructure.StructureSkinClass";
 	// Must match the offsets cache exactly: a name that is not in it makes AsaApi terminate the server (it
