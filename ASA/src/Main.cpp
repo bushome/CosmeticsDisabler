@@ -38,6 +38,8 @@
 // Stripping removes the skin with SetStructureSkin(null, 0, 0), the same call another operator ran on
 // 1,766 structures at 50 per second. The structure itself is untouched.
 
+#include <functional>
+
 #include "API/ARK/Ark.h"
 
 #include <chrono>
@@ -48,7 +50,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <limits>
 #include <algorithm>
 #include <optional>
@@ -63,6 +64,7 @@
 #include <vector>
 
 #include "CosmeticsLogic.h"
+#include "CosmeticsLog.h"
 #include "Database.h"   // MariaDB Connector/C wrapper + worker thread (used only with PlayerPreferenceStorage "Database")
 #include "PluginGuards.h"
 
@@ -70,10 +72,6 @@
 
 // Installs the per-viewer hooks the current settings need (defined after the hooks).
 void EnsureChannelHook();
-
-#ifndef PROJECT_NAME
-#define PROJECT_NAME "CosmeticsDisabler"
-#endif
 
 namespace
 {
@@ -380,14 +378,14 @@ namespace
 			}
 			g_optin_unreadable = true;
 			if (!was_unreadable)
-				Log::GetLog()->error("{} is there but cannot be opened; choices cannot be changed until it can (retrying every {} s)", OptInPath(),
+				CosmeticsLog::Error("{} is there but cannot be opened; choices cannot be changed until it can (retrying every {} s)", OptInPath(),
 					g_settings.database_refresh_seconds);
 			return;
 		}
 		try
 		{
 			g_optin = ChoicesFromJson(nlohmann::json::parse(file, nullptr, true, true));
-			Log::GetLog()->info("Hidden-skins players loaded: {}", g_optin.Size());
+			CosmeticsLog::Info("Hidden-skins players loaded: {}", g_optin.Size());
 		}
 		catch (const std::exception& e)
 		{
@@ -397,7 +395,7 @@ namespace
 			if (!g_optin_unreadable)
 				g_optin.Clear();
 			if (!was_unreadable || !g_optin_unreadable)
-				Log::GetLog()->error("{} is not readable ({}); {}", OptInPath(), e.what(),
+				CosmeticsLog::Error("{} is not readable ({}); {}", OptInPath(), e.what(),
 					g_optin_unreadable ? "it could not be kept as .bad either, so choices cannot be changed" : "kept as .bad, starting with an empty list");
 		}
 	}
@@ -446,9 +444,9 @@ namespace
 		g_db_results.Post([ok, what, error]
 		{
 			if (!ok && !g_db_failing)
-				Log::GetLog()->error("Player preferences database: {} failed: {} (retrying every {} s)", what, error, g_settings.database_refresh_seconds);
+				CosmeticsLog::Error("Player preferences database: {} failed: {} (retrying every {} s)", what, error, g_settings.database_refresh_seconds);
 			else if (ok && g_db_failing)
-				Log::GetLog()->info("Player preferences database: working again");
+				CosmeticsLog::Info("Player preferences database: working again");
 			g_db_failing = !ok;
 		});
 	}
@@ -481,7 +479,7 @@ namespace
 					g_db_results.Post([alter_error, table]
 					{
 						if (g_db_has_choice_column)
-							Log::GetLog()->error("Player preferences database: could not add the choice column ({}). Hiding all skins still works; hiding one group "
+							CosmeticsLog::Error("Player preferences database: could not add the choice column ({}). Hiding all skins still works; hiding one group "
 								"and turning blocked skins on do not until this is run on the database: {}", alter_error, SqlAddChoiceColumn(table));
 					});
 				}
@@ -504,7 +502,7 @@ namespace
 				if (seq != g_optin_write_seq || !g_unsaved_choices.empty())
 					return;
 				if (!g_db_loaded || fresh.Size() != g_optin.Size())
-					Log::GetLog()->info("Hidden-skins players (database): {}", fresh.Size());
+					CosmeticsLog::Info("Hidden-skins players (database): {}", fresh.Size());
 				g_optin = fresh;
 				// Players who joined before the first read are looked up again, now with their choice.
 				if (!g_db_loaded)
@@ -553,7 +551,7 @@ namespace
 		g_optin.Clear();
 		RefreshPreferences();
 		g_next_db_refresh = g_clock + g_settings.database_refresh_seconds;
-		Log::GetLog()->info("Player preferences: database {}:{}/{} table {}", g_db_config.host, g_db_config.port, g_db_config.name, g_db_config.table);
+		CosmeticsLog::Info("Player preferences: database {}:{}/{} table {}", g_db_config.host, g_db_config.port, g_db_config.name, g_db_config.table);
 	}
 
 	// At load and on Reload: the file, or the database.
@@ -598,7 +596,7 @@ namespace
 				g_unsaved_choices.clear();
 				return;
 			}
-			Log::GetLog()->error("Could not write {} (retrying every {} s)", OptInPath(), g_settings.database_refresh_seconds);
+			CosmeticsLog::Error("Could not write {} (retrying every {} s)", OptInPath(), g_settings.database_refresh_seconds);
 			for (auto& [id, next] : g_unsaved_choices)
 				next = retry;
 			return;
@@ -668,14 +666,14 @@ namespace
 		}
 		Settings parsed = ParseSettings(root);
 		for (const auto& [old_name, new_name] : RenamedKeysInUse(root))
-			Log::GetLog()->warn("config.json: {} was renamed to {} in 0.7; the old name still works, rename it when convenient", old_name, new_name);
+			CosmeticsLog::Warning("config.json: {} was renamed to {} in 0.7; the old name still works, rename it when convenient", old_name, new_name);
 		const std::vector<std::string> retired = RetiredKeysInUse(root);
 		if (!retired.empty())
 		{
 			std::string keys;
 			for (const std::string& key : retired)
 				keys += (keys.empty() ? "" : ", ") + key;
-			Log::GetLog()->info("config.json: {} no longer used (the probes were removed in 0.7) and can be deleted", keys);
+			CosmeticsLog::Info("config.json: {} no longer used (the probes were removed in 0.7) and can be deleted", keys);
 		}
 		return parsed;
 	}
@@ -694,7 +692,7 @@ namespace
 		{
 			ApplySettings(LoadSettings());
 			if (!g_config_error.empty())
-				Log::GetLog()->info("config.json loaded again; the fallback settings are no longer used");
+				CosmeticsLog::Info("config.json loaded again; the fallback settings are no longer used");
 			g_config_error.clear();
 			g_budget.Reset(g_settings.max_detail_lines_per_summary);
 			g_item_backup_failed = false;   // a reload tries the item backup file again
@@ -829,7 +827,7 @@ namespace
 			return true;
 		g_item_backup.close();
 		g_item_backup_failed = true;
-		Log::GetLog()->error("Item entry backup failed; entry skins will stay in place until plugin config is reloaded");
+		CosmeticsLog::Error("Item entry backup failed; entry skins will stay in place until plugin config is reloaded");
 		return false;
 	}
 
@@ -907,7 +905,7 @@ namespace
 		SetChoiceLater(id, choice);
 		g_watched_sessions.erase(id);
 		g_short_sessions.Forget(id);
-		Log::GetLog()->info("Structure skins blocked again for {} (connection platform {}): {} sessions in a row ended within {} s of joining", eos_id,
+		CosmeticsLog::Info("Structure skins blocked again for {} (connection platform {}): {} sessions in a row ended within {} s of joining", eos_id,
 			ConnectionPlatformLabel(platform), ShortSessionGuard::kSessionsInARow, g_settings.auto_reblock_seconds);
 		g_notices.push_back(Notice{ id, "Structure skins were turned off for you: you dropped out right after joining " + std::to_string(ShortSessionGuard::kSessionsInARow)
 			+ " times in a row, which can be a crash caused by skins. Use " + g_settings.show_skins_command + " structures to turn them on again.", g_clock + 45 });
@@ -944,7 +942,7 @@ namespace
 					+ " structures" + (g_scan_result.strip_failed > 0 ? " (" + std::to_string(g_scan_result.strip_failed) + " could not be changed)" : "")
 					+ (backup_used ? ", backup " + backup_name + " (undo with " + kRestoreCommand + " " + backup_name + ")" : "");
 			}
-			Log::GetLog()->info("{}", message);
+			CosmeticsLog::Info("{}", message);
 			NotifyPlayer(requester, message);
 			g_scope_team = 0;
 			g_scope_requester.clear();
@@ -977,7 +975,7 @@ namespace
 				+ (g_scan_result.strip_failed > 0 ? " (" + std::to_string(g_scan_result.strip_failed) + " could not be changed)" : "")
 				+ ".";
 		}
-		Log::GetLog()->info("Player strip (team {}, {}): {}{}", team, apply ? "confirmed" : "report", message,
+		CosmeticsLog::Info("Player strip (team {}, {}): {}{}", team, apply ? "confirmed" : "report", message,
 			backup_used ? " backup " + backup_name : "");
 		NotifyPlayer(requester, message);
 		g_scope_team = 0;
@@ -987,12 +985,12 @@ namespace
 
 	void FinishRun(const char* what)
 	{
-		Log::GetLog()->info("{} finished (scope: {})\n{}", what, g_scope_team == 0 ? std::string("whole map") : "team " + std::to_string(g_scope_team),
+		CosmeticsLog::Info("{} finished (scope: {})\n{}", what, g_scope_team == 0 ? std::string("whole map") : "team " + std::to_string(g_scope_team),
 			FormatScan(g_scan_result));
 		if (g_run == Run::StripDry && g_scope_team == 0)
 			g_dry_run_done = true;
 		if (g_run == Run::StripApply && g_backup_used)
-			Log::GetLog()->info("Backup: {}/{}  (undo with {} {})", BackupDir(), g_backup_name, kRestoreCommand, g_backup_name);
+			CosmeticsLog::Info("Backup: {}/{}  (undo with {} {})", BackupDir(), g_backup_name, kRestoreCommand, g_backup_name);
 		if (g_scope_team != 0)
 			FinishScopedRun(false, "");
 		g_run = Run::Idle;
@@ -1003,7 +1001,7 @@ namespace
 		++g_strip_run;
 		g_structure_batch.clear();
 		g_structure_backup_pending = false;
-		Log::GetLog()->error("Run stopped: {}", why);
+		CosmeticsLog::Error("Run stopped: {}", why);
 		if (g_scope_team != 0)
 			FinishScopedRun(true, why);
 		g_run = Run::Idle;
@@ -1233,7 +1231,7 @@ namespace
 
 		if (g_restore_next >= g_restore_entries.size() || world == nullptr)
 		{
-			Log::GetLog()->info("Restore finished: {} restored, {} structure missing, {} already skinned, {} without a skin class, {} failed",
+			CosmeticsLog::Info("Restore finished: {} restored, {} structure missing, {} already skinned, {} without a skin class, {} failed",
 				g_restore_done, g_restore_missing, g_restore_conflict, g_restore_skipped, g_restore_failed);
 			g_restore_entries.clear();
 			g_run = Run::Idle;
@@ -1291,7 +1289,7 @@ namespace
 		if (g_clock < g_next_auto_strip || AsaApi::GetApiUtils().GetWorld() == nullptr)
 			return;
 
-		Log::GetLog()->info("Automatic strip starting (StripOnMapLoad)");
+		CosmeticsLog::Info("Automatic strip starting (StripOnMapLoad)");
 		StartRun(Run::StripApply);
 		g_next_auto_strip = g_settings.strip_repeat_minutes > 0 ? g_clock + g_settings.strip_repeat_minutes * 60LL : LLONG_MAX;
 	}
@@ -1308,7 +1306,7 @@ namespace
 		DbTick();
 		NoticeTick();
 		if (!g_config_error.empty() && g_clock % 60 == 0)
-			Log::GetLog()->error("CONFIG NOT LOADED ({}); still on fallback settings (console blocking on). Fix config.json and run {}",
+			CosmeticsLog::Error("CONFIG NOT LOADED ({}); still on fallback settings (console blocking on). Fix config.json and run {}",
 				g_config_error, kReloadCommand);
 		MaybeAutoStrip();
 		try
@@ -1319,12 +1317,12 @@ namespace
 				g_saved_item_backup_pending = false;
 				g_item_backup_failed = true;
 				g_saved_item_batch.clear();
-				Log::GetLog()->error("Backup worker could not return a result. Unconfirmed strips were skipped");
+				CosmeticsLog::Error("Backup worker could not return a result. Unconfirmed strips were skipped");
 				if (g_run == Run::StripApply)
 					AbortRun("backup worker failed");
 			}
 			if (g_saved_items_skipped)
-				Log::GetLog()->warn("Saved-item backup queue was full. {} eligible items kept their skins",
+				CosmeticsLog::Warning("Saved-item backup queue was full. {} eligible items kept their skins",
 					std::exchange(g_saved_items_skipped, 0));
 			SubmitSavedItemBackup();
 			if (g_run == Run::Restore)
@@ -1391,13 +1389,13 @@ namespace
 		{
 			LoadPreferences();
 			EnsureChannelHook();
-			Log::GetLog()->info("Config reloaded: BlockSkinsForPlatforms={}, BlockSkinsForUnknownPlatforms={}, ReadConnectionPlatform={}, "
+			CosmeticsLog::Info("Config reloaded: BlockSkinsForPlatforms={}, BlockSkinsForUnknownPlatforms={}, ReadConnectionPlatform={}, "
 				"PCStructureSkinsDelay_Seconds={}, PCStructureSkinsPerSecond={}", nlohmann::json(g_settings.block_skins_for_platforms).dump(),
 				g_settings.block_skins_for_unknown_platforms, g_settings.read_connection_platform,
 				g_settings.pc_structure_skins_delay_seconds, g_settings.pc_structure_skins_per_second);
 			return "CosmeticsDisabler: config reloaded (hook toggles apply immediately)";
 		}
-		Log::GetLog()->error("Config reload failed: {}", error);
+		CosmeticsLog::Error("Config reload failed: {}", error);
 		return "CosmeticsDisabler: reload failed - " + error + " (previous settings kept)";
 	}
 
@@ -1426,7 +1424,7 @@ namespace
 		if (!g_settings.enable_strip)
 		{
 			const std::string refusal = "CosmeticsDisabler: strip refused, EnableStrip is false in config.json";
-			Log::GetLog()->warn("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
+			CosmeticsLog::Warning("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
 			return refusal;
 		}
 		if (!g_dry_run_done)
@@ -1454,7 +1452,7 @@ namespace
 		if (!g_settings.enable_strip)
 		{
 			const std::string refusal = "CosmeticsDisabler: restore refused, EnableStrip is false in config.json";
-			Log::GetLog()->warn("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
+			CosmeticsLog::Warning("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
 			return refusal;
 		}
 		if (!IsSafeBackupName(name))
@@ -1475,7 +1473,7 @@ namespace
 			catch (const std::exception&) { ++bad; }
 		}
 		if (bad > 0)
-			Log::GetLog()->warn("Restore: {} unreadable lines in {} were skipped", bad, name);
+			CosmeticsLog::Warning("Restore: {} unreadable lines in {} were skipped", bad, name);
 		if (g_restore_entries.empty())
 			return "CosmeticsDisabler: nothing to restore in " + name;
 
@@ -1512,7 +1510,7 @@ namespace
 		if (!g_settings.enable_strip)
 		{
 			const std::string refusal = "CosmeticsDisabler: strip refused, EnableStrip is false in config.json";
-			Log::GetLog()->warn("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
+			CosmeticsLog::Warning("{}", refusal);   // the reply only reaches the admin's chat; keep it in the log too
 			return refusal;
 		}
 		const auto report = g_admin_report_time.find(team);
@@ -1524,15 +1522,15 @@ namespace
 		g_scope_requester = g_command_caller;
 		g_scope_admin = true;
 		StartRun(Run::StripApply);
-		Log::GetLog()->info("StripTribe confirmed for tribe {} by {} (backup {})", team, g_command_caller.empty() ? std::string("RCON") : g_command_caller,
+		CosmeticsLog::Info("StripTribe confirmed for tribe {} by {} (backup {})", team, g_command_caller.empty() ? std::string("RCON") : g_command_caller,
 			g_backup_name);
 		return "CosmeticsDisabler: stripping tribe " + std::to_string(team) + " (backup " + g_backup_name + "); the result is sent here and to the log";
 	}
 
 	std::string RunStatus(const std::string&)
 	{
-		Log::GetLog()->info("{}", FormatStatus(g_counters, static_cast<int>(g_clock - g_window_start)));
-		Log::GetLog()->info("  connections known {}, /hideskins players {}, PC skin delay {} ({} PC connections tracked){}", g_connection_info.Count([](auto& info) { return info.connection.Get() != nullptr; }),
+		CosmeticsLog::Info("{}", FormatStatus(g_counters, static_cast<int>(g_clock - g_window_start)));
+		CosmeticsLog::Info("  connections known {}, /hideskins players {}, PC skin delay {} ({} PC connections tracked){}", g_connection_info.Count([](auto& info) { return info.connection.Get() != nullptr; }),
 			g_optin.Size(), g_settings.pc_structure_skins_delay_seconds > 0 ? std::to_string(g_settings.pc_structure_skins_delay_seconds) + " s" : "off",
 			PcSkinDelayTracked(), g_config_error.empty() ? "" : ", CONFIG NOT LOADED: " + g_config_error);
 		return "CosmeticsDisabler: blanked for blocked viewers in the last " + std::to_string(g_clock - g_window_start) + " s: structures "
@@ -1639,7 +1637,7 @@ namespace
 						NotifyPlayer(eos_id, "Could not save your choice. Try again in a minute.");
 						return;
 					}
-					Log::GetLog()->info("Player choice of {}: {}, saved to the database", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after));
+					CosmeticsLog::Info("Player choice of {}: {}, saved to the database", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after));
 					NotifyPlayer(eos_id, done);
 				});
 			});
@@ -1649,10 +1647,10 @@ namespace
 		if (!SaveOptIn())
 		{
 			g_optin.Set(eos_id, before);   // keep memory and file in step: undo the change
-			Log::GetLog()->error("Could not write {}", OptInPath());
+			CosmeticsLog::Error("Could not write {}", OptInPath());
 			return Tell(pc, "Could not save your choice. Tell an admin.");
 		}
-		Log::GetLog()->info("Player choice of {}: {}; {} players in the list", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after), g_optin.Size());
+		CosmeticsLog::Info("Player choice of {}: {}; {} players in the list", eos_id, after == SkinChoice{} ? "none" : ChoiceText(after), g_optin.Size());
 		Tell(pc, done);
 	}
 
@@ -1673,7 +1671,7 @@ namespace
 		if (before == SkinChoice{})
 			return "CosmeticsDisabler: " + eos_id + " has no saved choice";
 		SetChoiceLater(eos_id, SkinChoice{});
-		Log::GetLog()->info("ResetPlayer: {} back to the server's settings (was: {})", eos_id, ChoiceText(before));
+		CosmeticsLog::Info("ResetPlayer: {} back to the server's settings (was: {})", eos_id, ChoiceText(before));
 		return "CosmeticsDisabler: " + eos_id + " is back to the server's settings (was: " + ChoiceText(before) + "); it counts from their next login";
 	}
 
@@ -1705,7 +1703,7 @@ namespace
 			g_scope_team = team;
 			g_scope_requester = eos_id;
 			StartRun(Run::StripDry);
-			Log::GetLog()->info("Player strip report started for team {} by {}", team, eos_id);
+			CosmeticsLog::Info("Player strip report started for team {} by {}", team, eos_id);
 			return Tell(pc, "Counting the skins on your tribe's structures (nothing is changed). I will message you with the result.");
 		}
 		if (word != "confirm")
@@ -1718,7 +1716,7 @@ namespace
 		g_scope_team = team;
 		g_scope_requester = eos_id;
 		StartRun(Run::StripApply);
-		Log::GetLog()->info("Player strip confirmed for team {} by {} (backup {})", team, eos_id, g_backup_name);
+		CosmeticsLog::Info("Player strip confirmed for team {} by {} (backup {})", team, eos_id, g_backup_name);
 		Tell(pc, "Removing the skins from your tribe's structures. This takes a little while, I will message you when it is done.");
 	}
 
@@ -1865,7 +1863,7 @@ void Hook_UPrimalItem_InitFromNetInfo(UPrimalItem* item, FItemNetInfo* info, UWo
 					info->ItemSkinTemplateField().uClass = nullptr;
 					++g_counters.items_stripped_on_entry;
 					if (g_budget.Take())
-						Log::GetLog()->info("item skin removed on entry: {} skin={}", record.item_class, record.skin_class_name);
+						CosmeticsLog::Info("item skin removed on entry: {} skin={}", record.item_class, record.skin_class_name);
 				}
 			}
 		}
@@ -1890,7 +1888,7 @@ bool Hook_APrimalStructure_SetStructureSkin(APrimalStructure* structure, TSubcla
 				++g_counters.skin_applies_blocked;
 				g_counters.blocked_skin_classes.Add(skin_class.uClass != nullptr ? name : "id " + std::to_string(skin_id));
 				if (g_budget.Take())
-					Log::GetLog()->info("blocked skin apply: {} (id {}) on {}", name, skin_id, ClassNameOfObject(structure));
+					CosmeticsLog::Info("blocked skin apply: {} (id {}) on {}", name, skin_id, ClassNameOfObject(structure));
 				NotifyBlockedApply(structure);
 				return false;
 			}
@@ -1916,7 +1914,7 @@ bool Hook_UPrimalItem_UseItemOntoItem(UPrimalItem* skin_item, UPrimalItem* desti
 				++g_counters.item_skin_applies_blocked;
 				g_counters.blocked_skin_classes.Add(name);
 				if (g_budget.Take())
-					Log::GetLog()->info("blocked item skin apply: {} onto {}", name, ClassNameOfObject(destination));
+					CosmeticsLog::Info("blocked item skin apply: {} onto {}", name, ClassNameOfObject(destination));
 				if (pc != nullptr && !g_settings.block_skin_apply_message.empty())
 					AsaApi::GetApiUtils().SendServerMessage(pc, FColorList::Yellow, "{}", g_settings.block_skin_apply_message);
 				return false;
@@ -1951,7 +1949,7 @@ namespace
 				++g_counters.item_mod_ids_cleared_on_load;
 		}
 		if (g_budget.Take())
-			Log::GetLog()->info("Cosmetic removed on load: {} team={} skin={} mod={}",
+			CosmeticsLog::Info("Cosmetic removed on load: {} team={} skin={} mod={}",
 				record.item_class, record.owner_team, record.skin_class_name, record.mod_id);
 	}
 
@@ -1982,7 +1980,7 @@ namespace
 				{
 					g_item_backup_failed = true;
 					g_saved_item_batch.clear();
-					Log::GetLog()->error("Item load backup failed: {}. These skins stay in place", error);
+					CosmeticsLog::Error("Item load backup failed: {}. These skins stay in place", error);
 					return;
 				}
 				for (auto& strip : batch)
@@ -2240,13 +2238,13 @@ namespace
 				unblocked = Without(unblocked, SkinGroups::Structures);
 			info.allowed = listed | unblocked;
 			if (info.hidden != SkinGroups::None)
-				Log::GetLog()->info("{}: {} (connection platform {}) gets no {}", info.opted_in ? "/hideskins" : "TreatAsConsolePlayers", eos_id,
+				CosmeticsLog::Info("{}: {} (connection platform {}) gets no {}", info.opted_in ? "/hideskins" : "TreatAsConsolePlayers", eos_id,
 					ConnectionPlatformLabel(info.platform), info.hidden == SkinGroups::All ? "skins" : GroupsText(info.hidden));
 			if (Without(listed, info.hidden) != SkinGroups::None)
-				Log::GetLog()->info("AllowSkinsForPlayers: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform),
+				CosmeticsLog::Info("AllowSkinsForPlayers: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform),
 					GroupsText(Without(listed, info.hidden)));
 			if (unblocked != SkinGroups::None)
-				Log::GetLog()->info("/showskins: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform), GroupsText(unblocked));
+				CosmeticsLog::Info("/showskins: {} (connection platform {}) keeps {}", eos_id, ConnectionPlatformLabel(info.platform), GroupsText(unblocked));
 		}
 		g_connection_info.Store(key, info);
 		return info;
@@ -2297,7 +2295,7 @@ void Hook_AShooterPlayerController_ClientAddActorItem(AShooterPlayerController* 
 					++g_counters.items_custom_data_cleared;
 				}
 				if (g_budget.Take())
-					Log::GetLog()->info("single item to {}: skin {} blanked", viewer, skin);
+					CosmeticsLog::Info("single item to {}: skin {} blanked", viewer, skin);
 			}
 		}
 		catch (...)
@@ -2515,7 +2513,7 @@ __int64 Hook_UActorChannel_ReplicateActor(UActorChannel* channel)
 							{
 								g_weapon_logged.Store(weapon_viewer_key, true);
 								if (g_budget.Take())
-									Log::GetLog()->info("held weapon: {} skin={} mod={} blanked for {}", ClassNameOfObject(actor),
+									CosmeticsLog::Info("held weapon: {} skin={} mod={} blanked for {}", ClassNameOfObject(actor),
 										ClassName(held_skin_class), held_mod_id, ConnectionLabel(viewer_info));
 							}
 						}
@@ -2600,7 +2598,7 @@ void Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate(void* driver, UActor
 				return false;
 			++g_counters.skin_rpc_withheld;
 			if (g_budget.Take())
-				Log::GetLog()->info("skin multicast {} withheld from {} on {}", function->NameField().ToString().ToString(), ConnectionLabel(info),
+				CosmeticsLog::Info("skin multicast {} withheld from {} on {}", function->NameField().ToString().ToString(), ConnectionLabel(info),
 					ClassNameOfObject(target));
 			return true;
 		}, [] { return false; });
@@ -2645,7 +2643,7 @@ namespace
 			if (stats.start_clock == 0)
 			{
 				stats.start_clock = g_clock;
-				Log::GetLog()->info("PC skin delay: filling in skins for a PC connection after {} s ({} structures queued, {} per second)",
+				CosmeticsLog::Info("PC skin delay: filling in skins for a PC connection after {} s ({} structures queued, {} per second)",
 					g_clock - stats.first_clock, state.Pending(), g_settings.pc_structure_skins_per_second);
 			}
 			const auto start = std::chrono::steady_clock::now();
@@ -2673,7 +2671,7 @@ namespace
 			if (!state.Pending() && !stats.initial_fill_reported)
 			{
 				stats.initial_fill_reported = true;
-				Log::GetLog()->info("PC skin delay: done for a PC connection: {} released over {} s, {} plain sends, flush time {} us total, {} us longest tick",
+				CosmeticsLog::Info("PC skin delay: done for a PC connection: {} released over {} s, {} plain sends, flush time {} us total, {} us longest tick",
 					stats.released, g_clock - stats.start_clock, stats.deferred, stats.flush_us, stats.max_tick_us);
 			}
 		}
@@ -2688,25 +2686,25 @@ void EnsureChannelHook()
 	{
 		g_request_hook = TryHook(kHookRequestItems, &Hook_UPrimalInventoryComponent_ServerRequestItems,
 			&UPrimalInventoryComponent_ServerRequestItems_original);
-		Log::GetLog()->info("Hook (item request filter): ServerRequestItems {}", g_request_hook.Installed() ? "ok" : "FAILED");
+		CosmeticsLog::Info("Hook (item request filter): ServerRequestItems {}", g_request_hook.Installed() ? "ok" : "FAILED");
 	}
 	if (!g_add_item_hook.Installed() && g_settings.block_item_skins_for_consoles)
 	{
 		g_add_item_hook = TryHook(kHookAddActorItem, &Hook_AShooterPlayerController_ClientAddActorItem,
 			&AShooterPlayerController_ClientAddActorItem_original);
-		Log::GetLog()->info("Hook (single item filter): ClientAddActorItem {}", g_add_item_hook.Installed() ? "ok" : "FAILED");
+		CosmeticsLog::Info("Hook (single item filter): ClientAddActorItem {}", g_add_item_hook.Installed() ? "ok" : "FAILED");
 	}
 	if (!g_channel_hook.Installed() && (g_settings.block_structure_skins_for_consoles || g_settings.block_item_skins_for_consoles
 		|| g_settings.pc_structure_skins_delay_seconds > 0))
 	{
 		g_channel_hook = TryHook(kHookReplicateActor, &Hook_UActorChannel_ReplicateActor, &UActorChannel_ReplicateActor_original);
-		Log::GetLog()->info("Hook (per-viewer structure and weapon skins): ReplicateActor {}", g_channel_hook.Installed() ? "ok" : "FAILED");
+		CosmeticsLog::Info("Hook (per-viewer structure and weapon skins): ReplicateActor {}", g_channel_hook.Installed() ? "ok" : "FAILED");
 	}
 	if (!g_rpc_hook.Installed() && g_settings.block_structure_skins_for_consoles)
 	{
 		g_rpc_hook = TryHook(kHookRemoteFunction, &Hook_UNetDriver_ProcessRemoteFunctionForChannelPrivate,
 			&UNetDriver_ProcessRemoteFunctionForChannelPrivate_original);
-		Log::GetLog()->info("Hook (skin multicast filter): ProcessRemoteFunctionForChannelPrivate {}", g_rpc_hook.Installed() ? "ok" : "FAILED");
+		CosmeticsLog::Info("Hook (skin multicast filter): ProcessRemoteFunctionForChannelPrivate {}", g_rpc_hook.Installed() ? "ok" : "FAILED");
 	}
 }
 
@@ -2721,7 +2719,6 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 
 	g_registrations = std::make_unique<Registrations>();
 	g_structure_batch.reserve(1000);
-	Log::Get().Init(PROJECT_NAME);
 	GetAddress(static_cast<const void*>(nullptr), "UNetConnection.State");
 
 	std::string error;
@@ -2729,11 +2726,11 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	{
 		ApplySettings(SafeFallbackSettings());
 		g_config_error = error;
-		Log::GetLog()->error("************************************************************************");
-		Log::GetLog()->error("CONFIG NOT LOADED: {}", error);
-		Log::GetLog()->error("Running on FALLBACK settings: console skin blocking ON (structures and items), everything else OFF");
-		Log::GetLog()->error("(strips, player commands, PC skin delay). Fix config.json and run {}", kReloadCommand);
-		Log::GetLog()->error("************************************************************************");
+		CosmeticsLog::Error("************************************************************************");
+		CosmeticsLog::Error("CONFIG NOT LOADED: {}", error);
+		CosmeticsLog::Error("Running on FALLBACK settings: console skin blocking ON (structures and items), everything else OFF");
+		CosmeticsLog::Error("(strips, player commands, PC skin delay). Fix config.json and run {}", kReloadCommand);
+		CosmeticsLog::Error("************************************************************************");
 		g_budget.Reset(g_settings.max_detail_lines_per_summary);
 	}
 
@@ -2743,16 +2740,16 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	const bool ok_item = hooks.back().Installed();
 	hooks.push_back(TryHook(kSetSkinSymbol, &Hook_APrimalStructure_SetStructureSkin, &APrimalStructure_SetStructureSkin_original));
 	const bool ok_apply = hooks.back().Installed();
-	Log::GetLog()->info("Hooks: item net info {}, skin apply guard {}", ok_item ? "ok" : "FAILED", ok_apply ? "ok" : "FAILED");
+	CosmeticsLog::Info("Hooks: item net info {}, skin apply guard {}", ok_item ? "ok" : "FAILED", ok_apply ? "ok" : "FAILED");
 	hooks.push_back(TryHook(kHookInitFromNetInfo, &Hook_UPrimalItem_InitFromNetInfo, &UPrimalItem_InitFromNetInfo_original));
 	const bool ok_init = hooks.back().Installed();
 	hooks.push_back(TryHook(kHookLoadedFromSave, &Hook_UPrimalItem_InventoryLoadedFromSaveGame, &UPrimalItem_InventoryLoadedFromSaveGame_original));
 	const bool ok_load = hooks.back().Installed();
-	Log::GetLog()->info("Hook (saved item strip): InventoryLoadedFromSaveGame {}", ok_load ? "ok" : "FAILED");
+	CosmeticsLog::Info("Hook (saved item strip): InventoryLoadedFromSaveGame {}", ok_load ? "ok" : "FAILED");
 	hooks.push_back(TryHook(kHookUseItemOntoItem, &Hook_UPrimalItem_UseItemOntoItem, &UPrimalItem_UseItemOntoItem_original));
 	const bool ok_use = hooks.back().Installed();
-	Log::GetLog()->info("Hook (item skin apply guard): UseItemOntoItem {}", ok_use ? "ok" : "FAILED");
-	Log::GetLog()->info("Hook (item strip on entry): InitFromNetInfo {}", ok_init ? "ok" : "FAILED");
+	CosmeticsLog::Info("Hook (item skin apply guard): UseItemOntoItem {}", ok_use ? "ok" : "FAILED");
+	CosmeticsLog::Info("Hook (item strip on entry): InitFromNetInfo {}", ok_init ? "ok" : "FAILED");
 
 	AddBoth<&RunReload>(kReloadCommand);
 	AddBoth<&RunScan>(kScanCommand);
@@ -2778,7 +2775,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	EnsureChannelHook();
 
 	g_alive = true;
-	Log::GetLog()->info("CosmeticsDisabler {} loaded: console blocking structures {} items {}, PC skin delay {}, strip {}, filter items {}, "
+	CosmeticsLog::Info("CosmeticsDisabler {} loaded: console blocking structures {} items {}, PC skin delay {}, strip {}, filter items {}, "
 		"strip items on entry {}, block skin apply {}, strip on map load {}", kPluginVersion, g_settings.block_structure_skins_for_consoles ? "ON" : "off",
 		g_settings.block_item_skins_for_consoles ? "ON" : "off", g_settings.pc_structure_skins_delay_seconds > 0
 			? std::to_string(g_settings.pc_structure_skins_delay_seconds) + " s" : std::string("off"),

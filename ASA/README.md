@@ -218,8 +218,9 @@ Shared API checkout (optional): the project finds AsaApi through the `AsaApiDir`
 set by a `Directory.Build.props` above the repo, as on the dev machine) and falls back to the
 `extern\AsaApi` submodule.
 
-1. Make sure AsaApi is available (shared checkout, or `git submodule update --init --recursive`) and that
-   `out_lib\AsaApi.lib` exists there (build `AsaApi.sln` Release x64 once, or copy `AsaApi.lib` from the [AsaApi release](https://github.com/bushome/AsaApi/releases)).
+1. Use the modern AsaApi SDK with `Logger/SharedLog.h` and its matching `AsaApi.lib`. Build `AsaApi.sln` for
+   Release x64 to populate `out_lib\AsaApi.lib`, or set the `AsaApiImportLibrary` MSBuild property to the matching
+   staged import library.
 2. Open `CosmeticsDisabler.sln`, select **Release | x64**, build.
 3. Output: `out\CosmeticsDisabler.dll` (plus `.dll.arkapi` for hot reload) and the ready-to-copy folder
    `out\CosmeticsDisabler\`.
@@ -233,7 +234,8 @@ Copy the `out\CosmeticsDisabler\` folder to `ShooterGame\Binaries\Win64\ArkApi\P
 no other plugin. The server needs the Visual C++ runtime that AsaApi itself requires (see the ASABinaries repo). The
 MariaDB client library is linked into the DLL, so a database needs no extra files on the server.
 
-The startup line `CosmeticsDisabler 0.7.0 loaded: ...` confirms the version. When updating, compare your `config.json`
+Install the modernized AsaApi DLL with the `AsaApiLogMessage` export before loading this build. The startup line
+`CosmeticsDisabler 1.4 loaded: ...` confirms initialization. When updating, compare your `config.json`
 with the new one (see Config).
 
 ## What to look for

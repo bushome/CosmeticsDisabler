@@ -12,6 +12,7 @@
   <ItemGroup>
     
     <ClInclude Include="src\CosmeticsLogic.h" />
+    <ClInclude Include="src\CosmeticsLog.h" />
     <ClInclude Include="src\Database.h" />
     <ClInclude Include="src\MysqlGuards.h" />
     <ClInclude Include="src\PluginGuards.h" />
@@ -36,6 +37,7 @@
   <PropertyGroup>
     <AsaApiDir Condition="'$(AsaApiDir)' == ''">$(SolutionDir)extern\AsaApi\</AsaApiDir>
     <AsaApiDir>$([MSBuild]::EnsureTrailingSlash('$(AsaApiDir)'))</AsaApiDir>
+    <AsaApiImportLibrary Condition="'$(AsaApiImportLibrary)' == ''">$(AsaApiDir)out_lib\AsaApi.lib</AsaApiImportLibrary>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
@@ -65,9 +67,10 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>PROJECT_NAME="$(ProjectName)";NDEBUG;_WINDOWS;_USRDLL;_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS;_SILENCE_ALL_CXX20_DEPRECATION_WARNINGS;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>PROJECT_NAME="$(ProjectName)";ASAAPI_SHARED_LOG_ONLY;NDEBUG;_WINDOWS;_USRDLL;_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS;_SILENCE_ALL_CXX20_DEPRECATION_WARNINGS;_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <AdditionalIncludeDirectories>$(AsaApiDir)AsaApi\Core\Public\;$(AsaApiDir)AsaApi\Core\Public\API\UE\;$(ProjectDir)src\</AdditionalIncludeDirectories>
     </ClCompile>
@@ -78,7 +81,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableUAC>false</EnableUAC>
       <!-- libmariadb (static) needs ws2_32, secur32, crypt32, shlwapi and bcrypt; vcpkg links libmariadb itself. -->
-      <AdditionalDependencies>$(AsaApiDir)out_lib\AsaApi.lib;ws2_32.lib;secur32.lib;crypt32.lib;shlwapi.lib;bcrypt.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(AsaApiImportLibrary);ws2_32.lib;secur32.lib;crypt32.lib;shlwapi.lib;bcrypt.lib;$(CoreLibraryDependencies);%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PreBuildEvent>
       <Command>if exist "$(TargetDir)$(TargetFileName).arkapi" del /q "$(TargetDir)$(TargetFileName).arkapi"</Command>
@@ -100,6 +103,7 @@ copy /y "$(SolutionDir)..\LICENSE-LGPL-2.1.txt" "$(TargetDir)CosmeticsDisabler\"
   <!-- Fail early with a readable message if the AsaApi submodule or its lib is missing. -->
   <Target Name="CheckAsaApi" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('$(AsaApiDir)AsaApi\Core\Public\API\ARK\Ark.h')" Text="AsaApi headers not found in $(AsaApiDir). Run: git submodule update --init --recursive, or point AsaApiDir at a shared AsaApi checkout" />
-    <Error Condition="!Exists('$(AsaApiDir)out_lib\AsaApi.lib')" Text="AsaApi.lib not found in $(AsaApiDir)out_lib. Build $(AsaApiDir)AsaApi.sln (Release, x64), or copy AsaApi.lib from the Lib folder of the AsaApi release zip." />
+    <Error Condition="!Exists('$(AsaApiDir)AsaApi\Core\Public\Logger\SharedLog.h')" Text="The shared logging headers are missing. Set AsaApiDir to the modern AsaApi checkout." />
+    <Error Condition="!Exists('$(AsaApiImportLibrary)')" Text="AsaApi.lib not found at $(AsaApiImportLibrary). Build the modern AsaApi for Release x64 or set AsaApiImportLibrary to its import library." />
   </Target>
 </Project>

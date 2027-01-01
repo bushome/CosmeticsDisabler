@@ -53,7 +53,8 @@
 
 #include <ICommands.h>
 #include <IHooks.h>
-#include <Logger/Logger.h>
+
+#include "CosmeticsLog.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -82,22 +83,6 @@ namespace PluginGuards
 {
 	namespace Api = PLUGIN_GUARDS_API_NAMESPACE;
 
-	namespace Detail
-	{
-		// Logging must never throw out of a destructor or a catch block.
-		template <class... Args>
-		void LogError(const char* format, const Args&... args) noexcept
-		{
-			try
-			{
-				Log::GetLog()->error(format, args...);
-			}
-			catch (...)
-			{
-			}
-		}
-	}
-
 	// ---------------------------------------------------------------------------------------------
 	// Exceptions
 	// ---------------------------------------------------------------------------------------------
@@ -121,11 +106,11 @@ namespace PluginGuards
 		}
 		catch (const std::exception& error)
 		{
-			Detail::LogError("{}: {}", where, error.what());
+			CosmeticsLog::Error("{}: {}", where, error.what());
 		}
 		catch (...)
 		{
-			Detail::LogError("{}: unknown exception", where);
+			CosmeticsLog::Error("{}: unknown exception", where);
 		}
 		return std::forward<OnError>(on_error)();
 	}
@@ -185,11 +170,11 @@ namespace PluginGuards
 			try
 			{
 				if (!Api::GetHooks().DisableHook(function_name_, detour_))
-					Detail::LogError("PluginGuards: DisableHook failed for {}", function_name_);
+					CosmeticsLog::Error("PluginGuards: DisableHook failed for {}", function_name_);
 			}
 			catch (...)
 			{
-				Detail::LogError("PluginGuards: DisableHook threw for {}", function_name_);
+				CosmeticsLog::Error("PluginGuards: DisableHook threw for {}", function_name_);
 			}
 			detour_ = nullptr;
 			function_name_.clear();
@@ -249,11 +234,11 @@ namespace PluginGuards
 			try
 			{
 				if (!(Api::GetCommands().*remover_)(id_))
-					Detail::LogError("PluginGuards: removing {} failed", id_.ToString());
+					CosmeticsLog::Error("PluginGuards: removing {} failed", id_.ToString());
 			}
 			catch (...)
 			{
-				Detail::LogError("PluginGuards: removing a command or callback threw");
+				CosmeticsLog::Error("PluginGuards: removing a command or callback threw");
 			}
 			remover_ = nullptr;
 		}
